@@ -1,30 +1,42 @@
 import cors from "cors";
 import express from "express";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { GoogleGenAI, Type } from "@google/genai";
 import {
+  ROLES,
   canAccessCategory,
   createSession,
+  isBusinessWideRole,
   requireAuth,
   requireRole,
   revokeSession,
+  revokeUserSessions,
   sanitizeUser
 } from "./auth.js";
-import { AppError, ConflictError, ForbiddenError, NotFoundError, ValidationError } from "./errors.js";
+import {
+  AppError,
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  RateLimitError,
+  ValidationError
+} from "./errors.js";
 import {
   getRequestCatalystApp,
   repositories,
   runWithRequestContext
 } from "./repositories/index.js";
+import { createAuditService } from "./services/auditService.js";
 import { createInventoryService } from "./services/inventoryService.js";
 import { createPurchasingService } from "./services/purchasingService.js";
 import { MOVEMENT_TYPES, createStockMovementService } from "./services/stockMovementService.js";
 import { createSupplierService } from "./services/supplierService.js";
 import { createMediaStorage } from "./storage/mediaStorage.js";
-import { hashPassword, verifyPassword } from "./utils/crypto.js";
+import { DUMMY_PASSWORD_HASH, hashPassword, verifyPassword } from "./utils/crypto.js";
 import { runIdempotent } from "./utils/idempotency.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -34,6 +46,7 @@ const webSrcPath = resolve(__dirname, "../../web");
 const mediaStorage = createMediaStorage({
   getCatalystApp: getRequestCatalystApp
 });
+const auditService = createAuditService(repositories);
 const stockMovementService = createStockMovementService(repositories);
 const supplierService = createSupplierService(repositories);
 const inventoryService = createInventoryService(repositories, stockMovementService, mediaStorage);
@@ -43,7 +56,84 @@ const app = express();
 const port = Number(process.env.X_ZOHO_CATALYST_LISTEN_PORT || process.env.PORT || 3000);
 const host = "0.0.0.0";
 
+app.disable("x-powered-by");
 app.set("trust proxy", 1);
+
+function getClientIp(req) {
+  const raw = req.ip || req.socket?.remoteAddress || "unknown";
+  return String(raw).replace(/^::ffff:/, "") || "unknown";
+}
+
+function createSlidingWindowLimiter({ windowMs, max }) {
+  const buckets = new Map();
+  return {
+    check(key, customMessage = "Too many requests; please try again later") {
+      const now = Date.now();
+      const cutoff = now - windowMs;
+      if (buckets.size > 5000) {
+        for (const [k, stamps] of buckets.entries()) {
+          const fresh = stamps.filter((ts) => ts > cutoff);
+          if (fresh.length === 0) buckets.delete(k);
+          else buckets.set(k, fresh);
+        }
+      }
+      const existing = (buckets.get(key) || []).filter((ts) => ts > cutoff);
+      if (existing.length >= max) {
+        const oldest = existing[0] || now;
+        const retryAfterSeconds = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+        throw new RateLimitError(customMessage, retryAfterSeconds);
+      }
+      existing.push(now);
+      buckets.set(key, existing);
+      return { remaining: Math.max(0, max - existing.length) };
+    },
+    reset(key) {
+      buckets.delete(key);
+    }
+  };
+}
+
+const AUTH_RATE_LIMIT_WINDOW_MS = Math.max(10_000, Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000));
+const AUTH_RATE_LIMIT_MAX = Math.max(3, Number(process.env.AUTH_RATE_LIMIT_MAX || 10));
+const API_RATE_LIMIT_MAX = Math.max(60, Number(process.env.API_RATE_LIMIT_MAX || 400));
+const AI_RATE_LIMIT_MAX = Math.max(5, Number(process.env.AI_RATE_LIMIT_MAX || 20));
+
+const authLoginLimiter = createSlidingWindowLimiter({
+  windowMs: AUTH_RATE_LIMIT_WINDOW_MS,
+  max: AUTH_RATE_LIMIT_MAX
+});
+const authSetupLimiter = createSlidingWindowLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10
+});
+const aiLimiter = createSlidingWindowLimiter({
+  windowMs: 60 * 1000,
+  max: AI_RATE_LIMIT_MAX
+});
+const apiGeneralLimiter = createSlidingWindowLimiter({
+  windowMs: 60 * 1000,
+  max: API_RATE_LIMIT_MAX
+});
+
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(self), microphone=(self), geolocation=()");
+  if (req.secure) {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+  if (req.path === "/health" || req.path.startsWith("/api")) {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+  } else {
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https: blob:; media-src 'self' blob: data:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; base-uri 'self'; form-action 'self'"
+    );
+  }
+  next();
+});
 
 const configuredCorsOrigins = (process.env.CORS_ORIGINS || "")
   .split(",")
@@ -71,6 +161,16 @@ app.use(
   })
 );
 app.use(express.json({ limit: "15mb" }));
+
+// General API rate limiting (excludes /health)
+app.use("/api", (req, _res, next) => {
+  try {
+    apiGeneralLimiter.check(`api:${getClientIp(req)}`, "Too many API requests; please slow down");
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
 
 // Bind per-request AsyncLocalStorage context so Catalyst AppSail SDK can access incoming req headers
 app.use((req, _res, next) => {
@@ -107,6 +207,15 @@ function sendGeminiError(res, err, fallbackMessage) {
 }
 
 // Validation schemas
+const strongPasswordSchema = z
+  .string()
+  .min(8, "Password must be at least 8 characters")
+  .max(128, "Password must be at most 128 characters")
+  .regex(
+    /(?=.*[a-z])(?=.*[A-Z])(?=.*[\d\W_])/,
+    "Password must include uppercase, lowercase, and at least one number or symbol"
+  );
+
 const loginSchema = z.object({
   identifier: z.string().trim().min(1).max(120).optional(),
   username: z.string().trim().min(1).max(120).optional(),
@@ -118,10 +227,22 @@ const createUserSchema = z.object({
   username: z.string().trim().min(3).max(40).regex(/^[a-zA-Z0-9._-]+$/),
   email: z.string().trim().email().max(120),
   fullName: z.string().trim().min(2).max(100),
-  role: z.enum(["manager", "category_user"]),
+  role: z.enum([ROLES.ADMIN, ROLES.MANAGER, ROLES.CATEGORY_USER]),
   assignedCategory: z.string().trim().min(1).max(80).optional().nullable(),
-  password: z.string().min(8).max(200)
+  password: strongPasswordSchema
 });
+
+const updateUserSchema = z
+  .object({
+    fullName: z.string().trim().min(2).max(100).optional(),
+    role: z.enum([ROLES.ADMIN, ROLES.MANAGER, ROLES.CATEGORY_USER]).optional(),
+    assignedCategory: z.string().trim().min(1).max(80).optional().nullable(),
+    isActive: z.boolean().optional(),
+    password: strongPasswordSchema.optional()
+  })
+  .refine((val) => Object.keys(val).length > 0, {
+    message: "Provide at least one field to update"
+  });
 
 const subcategorySchema = z.object({
   category: z.string().trim().min(1).max(80),
@@ -364,11 +485,13 @@ app.get("/api/auth/status", async (_req, res, next) => {
 
 app.post("/api/auth/setup", async (req, res, next) => {
   try {
+    authSetupLimiter.check(`setup:${getClientIp(req)}`, "Too many setup attempts; please wait before retrying");
+
     const setupSchema = z.object({
       username: z.string().trim().min(3).max(40).regex(/^[a-zA-Z0-9._-]+$/),
       email: z.string().trim().email().max(120),
       fullName: z.string().trim().min(2).max(100),
-      password: z.string().min(8).max(200)
+      password: strongPasswordSchema
     });
 
     const parsed = setupSchema.safeParse(req.body);
@@ -380,25 +503,35 @@ app.post("/api/auth/setup", async (req, res, next) => {
     const userRow = await repositories.transactionManager.runInTransaction(async () => {
       const count = await repositories.users.count();
       if (count > 0) {
-        throw new ConflictError("Initial manager account already exists. Please sign in.");
+        throw new ConflictError("Initial administrator account already exists. Please sign in.");
       }
 
       return repositories.users.create({
-        id: "usr_manager",
+        id: "usr_admin",
         username: data.username,
         email: data.email,
         fullName: data.fullName,
-        role: "manager",
+        role: ROLES.ADMIN,
         assignedCategory: null,
         passwordHash: hashPassword(data.password)
       });
     });
 
+    const user = sanitizeUser(userRow);
     const session = await createSession(userRow.id);
+    await auditService.record({
+      user,
+      operationType: "AUTH_SETUP",
+      entityType: "user",
+      entityId: user.id,
+      newValue: user,
+      ipAddress: getClientIp(req)
+    });
+
     res.status(201).json({
       token: session.token,
       expiresAt: session.expiresAt,
-      user: sanitizeUser(userRow)
+      user
     });
   } catch (err) {
     next(err);
@@ -418,21 +551,55 @@ app.post("/api/auth/login", async (req, res, next) => {
       return res.status(400).json({ error: "Username or email is required" });
     }
 
-    const userRow = await repositories.users.findByIdentifier(loginId);
+    const clientIp = getClientIp(req);
+    const normalizedLoginId = loginId.toLowerCase();
+    authLoginLimiter.check(
+      `ip:${clientIp}`,
+      "Too many failed login attempts from this network. Please wait before trying again."
+    );
+    authLoginLimiter.check(
+      `id:${normalizedLoginId}`,
+      "Too many login attempts for this account. Please wait before trying again."
+    );
 
-    if (!userRow || !verifyPassword(password, userRow.password_hash)) {
+    const userRow = await repositories.users.findByIdentifier(loginId);
+    const passwordMatches = verifyPassword(
+      password,
+      userRow ? userRow.password_hash : DUMMY_PASSWORD_HASH
+    );
+
+    if (!userRow || !passwordMatches || !userRow.is_active) {
+      await auditService.record({
+        user: userRow ? sanitizeUser(userRow) : { id: null, username: loginId, role: null },
+        operationType: "AUTH_LOGIN_FAILURE",
+        entityType: "session",
+        entityId: userRow?.id || null,
+        status: "failure",
+        errorMessage: !userRow
+          ? "Unknown identifier"
+          : !passwordMatches
+            ? "Invalid password"
+            : "Deactivated account login attempt",
+        ipAddress: clientIp
+      });
       return res.status(401).json({ error: "Invalid username/email or password" });
     }
 
-    if (!userRow.is_active) {
-      return res.status(403).json({ error: "Account is deactivated" });
-    }
-
+    authLoginLimiter.reset(`id:${normalizedLoginId}`);
+    const user = sanitizeUser(userRow);
     const session = await createSession(userRow.id);
+    await auditService.record({
+      user,
+      operationType: "AUTH_LOGIN_SUCCESS",
+      entityType: "session",
+      entityId: user.id,
+      ipAddress: clientIp
+    });
+
     res.json({
       token: session.token,
       expiresAt: session.expiresAt,
-      user: sanitizeUser(userRow)
+      user
     });
   } catch (err) {
     next(err);
@@ -442,6 +609,13 @@ app.post("/api/auth/login", async (req, res, next) => {
 app.post("/api/auth/logout", requireAuth, async (req, res, next) => {
   try {
     await revokeSession(req.sessionTokenHash);
+    await auditService.record({
+      user: req.user,
+      operationType: "AUTH_LOGOUT",
+      entityType: "session",
+      entityId: req.user.id,
+      ipAddress: getClientIp(req)
+    });
     res.json({ ok: true });
   } catch (err) {
     next(err);
@@ -455,7 +629,7 @@ app.get("/api/auth/me", requireAuth, (req, res) => {
   });
 });
 
-app.get("/api/users", requireAuth, requireRole("manager"), async (_req, res, next) => {
+app.get("/api/users", requireAuth, requireRole(ROLES.ADMIN), async (_req, res, next) => {
   try {
     const rows = await repositories.users.listAll();
     res.json(rows.map(sanitizeUser));
@@ -464,7 +638,7 @@ app.get("/api/users", requireAuth, requireRole("manager"), async (_req, res, nex
   }
 });
 
-app.post("/api/users", requireAuth, requireRole("manager"), async (req, res, next) => {
+app.post("/api/users", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
   try {
     const parsed = createUserSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -473,7 +647,7 @@ app.post("/api/users", requireAuth, requireRole("manager"), async (req, res, nex
 
     const data = parsed.data;
     let assignedCategory = null;
-    if (data.role === "category_user") {
+    if (data.role === ROLES.CATEGORY_USER) {
       if (!data.assignedCategory) {
         throw new ValidationError("assignedCategory is required for category_user accounts");
       }
@@ -483,7 +657,7 @@ app.post("/api/users", requireAuth, requireRole("manager"), async (req, res, nex
       assignedCategory = data.assignedCategory;
     }
 
-    const id = `usr_${cryptoRandomToken8()}`;
+    const id = `usr_${randomUUID().slice(0, 12)}`;
     const created = await repositories.users.create({
       id,
       username: data.username,
@@ -494,17 +668,111 @@ app.post("/api/users", requireAuth, requireRole("manager"), async (req, res, nex
       passwordHash: hashPassword(data.password)
     });
 
-    res.status(201).json({ user: sanitizeUser(created) });
+    const sanitized = sanitizeUser(created);
+    await auditService.record({
+      user: req.user,
+      operationType: "USER_CREATE",
+      entityType: "user",
+      entityId: sanitized.id,
+      category: sanitized.assignedCategory,
+      newValue: sanitized,
+      ipAddress: getClientIp(req)
+    });
+
+    res.status(201).json({ user: sanitized });
   } catch (err) {
     next(err);
   }
 });
 
-function cryptoRandomToken8() {
-  return Math.random().toString(16).slice(2, 10) + Date.now().toString(16).slice(-4);
-}
+app.patch("/api/users/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const parsed = updateUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid user update payload", details: parsed.error.flatten() });
+    }
 
-// Manager Subcategories API
+    const existing = await repositories.users.findById(req.params.id);
+    if (!existing) {
+      throw new NotFoundError("User not found");
+    }
+
+    const data = parsed.data;
+    const nextRole = data.role ?? existing.role;
+    const nextIsActive = data.isActive !== undefined ? data.isActive : Boolean(existing.is_active);
+
+    let nextAssignedCategory =
+      data.assignedCategory !== undefined ? data.assignedCategory : existing.assigned_category;
+    if (nextRole === ROLES.CATEGORY_USER) {
+      if (!nextAssignedCategory) {
+        throw new ValidationError("assignedCategory is required for category_user accounts");
+      }
+      if (!(await repositories.categories.exists(nextAssignedCategory))) {
+        throw new ValidationError(`Unknown category: ${nextAssignedCategory}`);
+      }
+    } else {
+      nextAssignedCategory = null;
+    }
+
+    if (
+      existing.role === ROLES.ADMIN &&
+      Boolean(existing.is_active) &&
+      (nextRole !== ROLES.ADMIN || !nextIsActive)
+    ) {
+      const activeAdminCount = await repositories.users.countByRole(ROLES.ADMIN, { activeOnly: true });
+      if (activeAdminCount <= 1) {
+        throw new ConflictError("Cannot demote or deactivate the last active admin account");
+      }
+    }
+
+    const updateFields = {};
+    if (data.fullName !== undefined) updateFields.fullName = data.fullName;
+    if (data.role !== undefined) updateFields.role = nextRole;
+    if (data.role !== undefined || data.assignedCategory !== undefined) {
+      updateFields.assignedCategory = nextAssignedCategory;
+    }
+    if (data.isActive !== undefined) updateFields.isActive = nextIsActive;
+    if (data.password !== undefined) updateFields.passwordHash = hashPassword(data.password);
+
+    const updatedRow = await repositories.users.update(req.params.id, updateFields);
+    if (!updatedRow) {
+      throw new NotFoundError("User not found");
+    }
+
+    const shouldRevokeSessions =
+      data.role !== undefined ||
+      data.assignedCategory !== undefined ||
+      data.isActive !== undefined ||
+      data.password !== undefined;
+
+    if (shouldRevokeSessions) {
+      await revokeUserSessions(req.params.id);
+    }
+
+    const previousUser = sanitizeUser(existing);
+    const updatedUser = sanitizeUser(updatedRow);
+    await auditService.record({
+      user: req.user,
+      operationType: "USER_UPDATE",
+      entityType: "user",
+      entityId: updatedUser.id,
+      category: updatedUser.assignedCategory,
+      previousValue: previousUser,
+      newValue: {
+        ...updatedUser,
+        passwordReset: Boolean(data.password),
+        sessionsRevoked: shouldRevokeSessions
+      },
+      ipAddress: getClientIp(req)
+    });
+
+    res.json({ user: updatedUser });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Manager & Admin Subcategories API
 app.get("/api/subcategories", requireAuth, async (_req, res, next) => {
   try {
     res.json(await repositories.categories.listSubcategoriesMap());
@@ -513,7 +781,7 @@ app.get("/api/subcategories", requireAuth, async (_req, res, next) => {
   }
 });
 
-app.post("/api/subcategories", requireAuth, requireRole("manager"), async (req, res, next) => {
+app.post("/api/subcategories", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), async (req, res, next) => {
   try {
     const parsed = subcategorySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -522,6 +790,15 @@ app.post("/api/subcategories", requireAuth, requireRole("manager"), async (req, 
 
     const { category, subcategory } = parsed.data;
     const result = await repositories.categories.addSubcategory(category, subcategory);
+    await auditService.record({
+      user: req.user,
+      operationType: "SUBCATEGORY_CREATE",
+      entityType: "subcategory",
+      entityId: `${result.category}:${result.subcategory}`,
+      category: result.category,
+      newValue: result,
+      ipAddress: getClientIp(req)
+    });
     res.status(result.alreadyExists ? 200 : 201).json(result);
   } catch (err) {
     next(err);
@@ -547,13 +824,21 @@ app.get("/api/suppliers/:id", requireAuth, async (req, res, next) => {
   }
 });
 
-app.post("/api/suppliers", requireAuth, async (req, res, next) => {
+app.post("/api/suppliers", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), async (req, res, next) => {
   try {
     const parsed = supplierCreateSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid supplier payload", details: parsed.error.flatten() });
     }
     const created = await supplierService.createSupplier(parsed.data);
+    await auditService.record({
+      user: req.user,
+      operationType: "SUPPLIER_CREATE",
+      entityType: "supplier",
+      entityId: created.id,
+      newValue: created,
+      ipAddress: getClientIp(req)
+    });
     res.status(201).json(created);
   } catch (err) {
     next(err);
@@ -566,15 +851,25 @@ async function handleSupplierUpdate(req, res, next) {
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid supplier update payload", details: parsed.error.flatten() });
     }
+    const previous = await repositories.suppliers.findById(req.params.id);
     const updated = await supplierService.updateSupplier(req.params.id, parsed.data);
+    await auditService.record({
+      user: req.user,
+      operationType: "SUPPLIER_UPDATE",
+      entityType: "supplier",
+      entityId: updated.id,
+      previousValue: previous,
+      newValue: updated,
+      ipAddress: getClientIp(req)
+    });
     res.json(updated);
   } catch (err) {
     next(err);
   }
 }
 
-app.put("/api/suppliers/:id", requireAuth, handleSupplierUpdate);
-app.patch("/api/suppliers/:id", requireAuth, handleSupplierUpdate);
+app.put("/api/suppliers/:id", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), handleSupplierUpdate);
+app.patch("/api/suppliers/:id", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), handleSupplierUpdate);
 
 // Multi-line Purchase Invoices & Payments API
 app.get("/api/invoices", requireAuth, async (req, res, next) => {
@@ -596,19 +891,37 @@ app.get("/api/invoices/:id", requireAuth, async (req, res, next) => {
   }
 });
 
-app.post("/api/invoices", requireAuth, async (req, res, next) => {
+app.post("/api/invoices", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), async (req, res, next) => {
   try {
     const parsed = createInvoiceSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid purchase invoice payload", details: parsed.error.flatten() });
     }
+    let createdResult = null;
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 201,
-      action: () => purchasingService.createInvoice(parsed.data, req.user)
+      action: async () => {
+        createdResult = await purchasingService.createInvoice(parsed.data, req.user);
+        return createdResult;
+      }
     });
+    if (!res.getHeader("Idempotency-Replayed") && createdResult) {
+      await auditService.record({
+        user: req.user,
+        operationType: "INVOICE_CREATE",
+        entityType: "purchase_invoice",
+        entityId: createdResult.invoice.id,
+        newValue: {
+          invoice: createdResult.invoice,
+          lineCount: createdResult.lines.length,
+          paymentCount: createdResult.payments.length
+        },
+        ipAddress: getClientIp(req)
+      });
+    }
   } catch (err) {
     next(err);
   }
@@ -620,36 +933,88 @@ async function handleUpdateInvoice(req, res, next) {
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid purchase invoice update payload", details: parsed.error.flatten() });
     }
+    const previous = await repositories.purchaseInvoices.findById(req.params.id);
     const result = await purchasingService.updateInvoice(req.params.id, parsed.data, req.user);
+    await auditService.record({
+      user: req.user,
+      operationType: "INVOICE_UPDATE",
+      entityType: "purchase_invoice",
+      entityId: result.invoice.id,
+      previousValue: previous,
+      newValue: result.invoice,
+      ipAddress: getClientIp(req)
+    });
     res.json(result);
   } catch (err) {
     next(err);
   }
 }
 
-app.put("/api/invoices/:id", requireAuth, handleUpdateInvoice);
-app.patch("/api/invoices/:id", requireAuth, handleUpdateInvoice);
+app.put("/api/invoices/:id", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), handleUpdateInvoice);
+app.patch("/api/invoices/:id", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), handleUpdateInvoice);
 
-app.post("/api/invoices/:id/payments", requireAuth, async (req, res, next) => {
+app.post("/api/invoices/:id/payments", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), async (req, res, next) => {
   try {
     const parsed = paymentEntrySchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid payment payload", details: parsed.error.flatten() });
     }
+    let paymentResult = null;
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 201,
-      action: () => purchasingService.addPaymentToInvoice(req.params.id, parsed.data, req.user)
+      action: async () => {
+        paymentResult = await purchasingService.addPaymentToInvoice(req.params.id, parsed.data, req.user);
+        return paymentResult;
+      }
     });
+    if (!res.getHeader("Idempotency-Replayed") && paymentResult) {
+      await auditService.record({
+        user: req.user,
+        operationType: "PAYMENT_RECORD",
+        entityType: "payment",
+        entityId: paymentResult.payment.id,
+        newValue: {
+          invoiceId: paymentResult.invoice.id,
+          invoiceStatus: paymentResult.invoice.status,
+          payment: paymentResult.payment
+        },
+        ipAddress: getClientIp(req)
+      });
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Audit Logs (Admin & Manager Read-Only; Immutable)
+app.get("/api/audit-logs", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), async (req, res, next) => {
+  try {
+    const rawLimit = Number(req.query.limit || 100);
+    const limit = Math.min(200, Math.max(1, Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 100));
+    const logs = await auditService.listLogs({
+      operationType: req.query.operationType ? String(req.query.operationType) : null,
+      entityType: req.query.entityType ? String(req.query.entityType) : null,
+      entityId: req.query.entityId ? String(req.query.entityId) : null,
+      userId: req.query.userId ? String(req.query.userId) : null,
+      status: req.query.status ? String(req.query.status) : null,
+      limit
+    });
+    res.json({ logs });
   } catch (err) {
     next(err);
   }
 });
 
 // AI Voice & Image Endpoints
-app.post("/api/ai/transcribe-voice", requireAuth, async (req, res) => {
+app.post("/api/ai/transcribe-voice", requireAuth, async (req, res, next) => {
+  try {
+    aiLimiter.check(`ai:${req.user.id}`, "AI rate limit exceeded; please wait a moment");
+  } catch (err) {
+    return next(err);
+  }
   const parsed = audioPayloadSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: "Missing or invalid audioData payload" });
@@ -700,7 +1065,12 @@ app.post("/api/ai/transcribe-voice", requireAuth, async (req, res) => {
   }
 });
 
-app.post("/api/ai/analyze-voice", requireAuth, async (req, res) => {
+app.post("/api/ai/analyze-voice", requireAuth, async (req, res, next) => {
+  try {
+    aiLimiter.check(`ai:${req.user.id}`, "AI rate limit exceeded; please wait a moment");
+  } catch (err) {
+    return next(err);
+  }
   const parsed = audioPayloadSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: "Missing or invalid audioData payload" });
@@ -781,7 +1151,12 @@ Preserve native script for description/transcription where spoken.`
   }
 });
 
-app.post("/api/ai/analyze-image", requireAuth, async (req, res) => {
+app.post("/api/ai/analyze-image", requireAuth, async (req, res, next) => {
+  try {
+    aiLimiter.check(`ai:${req.user.id}`, "AI rate limit exceeded; please wait a moment");
+  } catch (err) {
+    return next(err);
+  }
   const parsed = imagePayloadSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: "Missing or invalid imageData payload" });
@@ -893,13 +1268,28 @@ app.post("/api/items", requireAuth, async (req, res, next) => {
       return res.status(400).json({ error: "Invalid item", details: parsed.error.flatten() });
     }
 
+    let createdItem = null;
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 201,
-      action: () => inventoryService.createItem(parsed.data, req.user)
+      action: async () => {
+        createdItem = await inventoryService.createItem(parsed.data, req.user);
+        return createdItem;
+      }
     });
+    if (!res.getHeader("Idempotency-Replayed") && createdItem) {
+      await auditService.record({
+        user: req.user,
+        operationType: "ITEM_CREATE",
+        entityType: "inventory_item",
+        entityId: createdItem.id,
+        category: createdItem.category,
+        newValue: createdItem,
+        ipAddress: getClientIp(req)
+      });
+    }
   } catch (err) {
     next(err);
   }
@@ -918,7 +1308,18 @@ app.patch("/api/items/:id", requireAuth, async (req, res, next) => {
       return res.status(400).json({ error: "Invalid item update", details: parsed.error.flatten() });
     }
 
+    const previous = await repositories.inventory.findById(req.params.id);
     const updated = await inventoryService.updateItemMetadata(req.params.id, parsed.data, req.user);
+    await auditService.record({
+      user: req.user,
+      operationType: "ITEM_METADATA_UPDATE",
+      entityType: "inventory_item",
+      entityId: updated.id,
+      category: updated.category,
+      previousValue: previous,
+      newValue: updated,
+      ipAddress: getClientIp(req)
+    });
     res.json(updated);
   } catch (err) {
     next(err);
@@ -941,13 +1342,35 @@ app.post("/api/items/:id/adjustments", requireAuth, async (req, res, next) => {
       return res.status(400).json({ error: "Invalid stock adjustment", details: parsed.error.flatten() });
     }
 
+    let adjustmentResult = null;
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 201,
-      action: () => inventoryService.adjustItemStock(req.params.id, parsed.data, req.user)
+      action: async () => {
+        adjustmentResult = await inventoryService.adjustItemStock(req.params.id, parsed.data, req.user);
+        return adjustmentResult;
+      }
     });
+    if (!res.getHeader("Idempotency-Replayed") && adjustmentResult) {
+      await auditService.record({
+        user: req.user,
+        operationType: "STOCK_ADJUSTMENT",
+        entityType: "stock_movement",
+        entityId: adjustmentResult.movement?.id || req.params.id,
+        category: adjustmentResult.item?.category || null,
+        previousValue: adjustmentResult.movement
+          ? { quantity: adjustmentResult.movement.quantityBefore }
+          : null,
+        newValue: {
+          quantity: adjustmentResult.movement?.quantityAfter ?? adjustmentResult.item?.quantity,
+          movementType: adjustmentResult.movement?.movementType,
+          reason: parsed.data.reason
+        },
+        ipAddress: getClientIp(req)
+      });
+    }
   } catch (err) {
     next(err);
   }
@@ -960,13 +1383,33 @@ app.post("/api/items/:id/transfer", requireAuth, async (req, res, next) => {
       return res.status(400).json({ error: "Invalid stock transfer", details: parsed.error.flatten() });
     }
 
+    let transferResult = null;
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 201,
-      action: () => inventoryService.transferItemStock(req.params.id, parsed.data, req.user)
+      action: async () => {
+        transferResult = await inventoryService.transferItemStock(req.params.id, parsed.data, req.user);
+        return transferResult;
+      }
     });
+    if (!res.getHeader("Idempotency-Replayed") && transferResult) {
+      await auditService.record({
+        user: req.user,
+        operationType: "STOCK_TRANSFER",
+        entityType: "stock_transfer",
+        entityId: transferResult.transferId,
+        category: transferResult.sourceItem?.category || null,
+        newValue: {
+          sourceItemId: transferResult.sourceItem?.id,
+          destinationItemId: transferResult.destinationItem?.id,
+          quantity: parsed.data.quantity,
+          reason: parsed.data.reason
+        },
+        ipAddress: getClientIp(req)
+      });
+    }
   } catch (err) {
     next(err);
   }
@@ -991,18 +1434,39 @@ app.post("/api/movements/:id/reverse", requireAuth, async (req, res, next) => {
     if (!canAccessCategory(req.user, item.category)) {
       throw new ForbiddenError("Access denied for this item's category");
     }
+    if (!isBusinessWideRole(req.user) && original.createdBy !== req.user.id) {
+      throw new ForbiddenError("Category users can only reverse stock movements they created");
+    }
 
+    let reversalResult = null;
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 201,
-      action: () =>
-        stockMovementService.reverseMovement(req.params.id, {
+      action: async () => {
+        reversalResult = await stockMovementService.reverseMovement(req.params.id, {
           reason: parsed.data.reason,
           createdBy: req.user.id
-        })
+        });
+        return reversalResult;
+      }
     });
+    if (!res.getHeader("Idempotency-Replayed") && reversalResult) {
+      await auditService.record({
+        user: req.user,
+        operationType: "MOVEMENT_REVERSAL",
+        entityType: "stock_movement",
+        entityId: reversalResult.movement?.id || req.params.id,
+        category: item.category,
+        previousValue: { reversedMovementId: original.id, quantity: reversalResult.movement?.quantityBefore },
+        newValue: {
+          quantity: reversalResult.movement?.quantityAfter,
+          movementType: reversalResult.movement?.movementType
+        },
+        ipAddress: getClientIp(req)
+      });
+    }
   } catch (err) {
     next(err);
   }
@@ -1016,16 +1480,31 @@ app.post("/api/items/:id/reconciliation", requireAuth, async (req, res, next) =>
       return res.status(400).json({ error: "Invalid reconciliation", details: parsed.error.flatten() });
     }
 
+    let reconcileResult = null;
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 201,
-      action: () =>
-        purchasingService.reconcileSingleItem(req.params.id, parsed.data, req.user, {
+      action: async () => {
+        reconcileResult = await purchasingService.reconcileSingleItem(req.params.id, parsed.data, req.user, {
           isUpdate: false
-        })
+        });
+        return reconcileResult;
+      }
     });
+    if (!res.getHeader("Idempotency-Replayed") && reconcileResult) {
+      const reconciledItem = await repositories.inventory.findById(req.params.id);
+      await auditService.record({
+        user: req.user,
+        operationType: "RECONCILIATION_SAVE",
+        entityType: "purchase_invoice",
+        entityId: reconcileResult.invoiceId,
+        category: reconciledItem?.category || null,
+        newValue: reconcileResult,
+        ipAddress: getClientIp(req)
+      });
+    }
   } catch (err) {
     next(err);
   }
@@ -1038,16 +1517,31 @@ async function handleUpdateReconciliation(req, res, next) {
       return res.status(400).json({ error: "Invalid reconciliation", details: parsed.error.flatten() });
     }
 
+    let reconcileResult = null;
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 200,
-      action: () =>
-        purchasingService.reconcileSingleItem(req.params.id, parsed.data, req.user, {
+      action: async () => {
+        reconcileResult = await purchasingService.reconcileSingleItem(req.params.id, parsed.data, req.user, {
           isUpdate: true
-        })
+        });
+        return reconcileResult;
+      }
     });
+    if (!res.getHeader("Idempotency-Replayed") && reconcileResult) {
+      const reconciledItem = await repositories.inventory.findById(req.params.id);
+      await auditService.record({
+        user: req.user,
+        operationType: "RECONCILIATION_SAVE",
+        entityType: "purchase_invoice",
+        entityId: reconcileResult.invoiceId,
+        category: reconciledItem?.category || null,
+        newValue: reconcileResult,
+        ipAddress: getClientIp(req)
+      });
+    }
   } catch (err) {
     next(err);
   }
@@ -1068,7 +1562,32 @@ app.get("*", (req, res, next) => {
   res.sendFile(indexFile);
 });
 
-app.use((error, _req, res, _next) => {
+app.use(async (error, req, res, _next) => {
+  if (error?.type === "entity.parse.failed" || (error instanceof SyntaxError && "body" in error)) {
+    return res.status(400).json({
+      error: "Malformed JSON request body",
+      code: "INVALID_JSON"
+    });
+  }
+  if (error instanceof RateLimitError) {
+    res.setHeader("Retry-After", String(error.retryAfterSeconds || 60));
+    return res.status(429).json({
+      error: error.message,
+      code: error.code,
+      details: error.details
+    });
+  }
+  if (error instanceof ForbiddenError) {
+    await auditService.record({
+      user: req.user || null,
+      operationType: "AUTHZ_DENIED",
+      entityType: "http_route",
+      entityId: `${req.method} ${req.path}`,
+      status: "failure",
+      errorMessage: error.message,
+      ipAddress: getClientIp(req)
+    });
+  }
   if (error instanceof AppError) {
     return res.status(error.statusCode).json({
       error: error.message,

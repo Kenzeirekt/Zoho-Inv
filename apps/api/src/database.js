@@ -875,6 +875,120 @@ export const MIGRATIONS = [
         targetDb.exec("ALTER TABLE purchase_invoices DROP COLUMN version;");
       }
     }
+  },
+  {
+    version: 5,
+    name: "005_security_roles_audit_logs",
+    requiresForeignKeysOff: true,
+    up: (targetDb) => {
+      targetDb.exec(`
+        CREATE TABLE users_v5 (
+          id TEXT PRIMARY KEY,
+          username TEXT NOT NULL UNIQUE,
+          email TEXT NOT NULL UNIQUE,
+          full_name TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('admin', 'manager', 'category_user')),
+          assigned_category TEXT,
+          password_hash TEXT NOT NULL,
+          is_active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        INSERT INTO users_v5 (id, username, email, full_name, role, assigned_category, password_hash, is_active, created_at)
+        SELECT id, username, email, full_name, role, assigned_category, password_hash, is_active, created_at
+        FROM users;
+
+        DROP TABLE users;
+        ALTER TABLE users_v5 RENAME TO users;
+      `);
+
+      // Ensure an existing deployment with only a manager account has an initial admin
+      const adminCount = targetDb.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin'").get()?.count || 0;
+      if (adminCount === 0) {
+        const primary =
+          targetDb.prepare("SELECT id FROM users WHERE id = 'usr_manager' AND role = 'manager'").get() ||
+          targetDb.prepare("SELECT id FROM users WHERE role = 'manager' AND is_active = 1 ORDER BY created_at ASC, rowid ASC LIMIT 1").get();
+        if (primary) {
+          targetDb.prepare("UPDATE users SET role = 'admin' WHERE id = ?").run(primary.id);
+        }
+      }
+
+      targetDb.exec(`
+        CREATE TABLE IF NOT EXISTS audit_logs (
+          id TEXT PRIMARY KEY,
+          user_id TEXT,
+          username TEXT,
+          user_role TEXT,
+          operation_type TEXT NOT NULL,
+          entity_type TEXT,
+          entity_id TEXT,
+          category TEXT,
+          previous_value_json TEXT,
+          new_value_json TEXT,
+          status TEXT NOT NULL CHECK (status IN ('success', 'failure')),
+          error_message TEXT,
+          ip_address TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_created
+          ON audit_logs (created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_user_op
+          ON audit_logs (user_id, operation_type, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_entity
+          ON audit_logs (entity_type, entity_id, created_at DESC);
+
+        CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_update
+        BEFORE UPDATE ON audit_logs
+        BEGIN
+          SELECT RAISE(ABORT, 'audit_logs is append-only and cannot be modified');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_delete
+        BEFORE DELETE ON audit_logs
+        BEGIN
+          SELECT RAISE(ABORT, 'audit_logs is append-only and cannot be deleted');
+        END;
+      `);
+    },
+    down: (targetDb) => {
+      targetDb.exec(`
+        DROP TRIGGER IF EXISTS trg_audit_logs_no_delete;
+        DROP TRIGGER IF EXISTS trg_audit_logs_no_update;
+        DROP INDEX IF EXISTS idx_audit_logs_entity;
+        DROP INDEX IF EXISTS idx_audit_logs_user_op;
+        DROP INDEX IF EXISTS idx_audit_logs_created;
+        DROP TABLE IF EXISTS audit_logs;
+
+        CREATE TABLE users_v4 (
+          id TEXT PRIMARY KEY,
+          username TEXT NOT NULL UNIQUE,
+          email TEXT NOT NULL UNIQUE,
+          full_name TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('manager', 'category_user')),
+          assigned_category TEXT,
+          password_hash TEXT NOT NULL,
+          is_active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        INSERT INTO users_v4 (id, username, email, full_name, role, assigned_category, password_hash, is_active, created_at)
+        SELECT
+          id,
+          username,
+          email,
+          full_name,
+          CASE WHEN role = 'admin' THEN 'manager' ELSE role END,
+          assigned_category,
+          password_hash,
+          is_active,
+          created_at
+        FROM users;
+
+        DROP TABLE users;
+        ALTER TABLE users_v4 RENAME TO users;
+      `);
+    }
   }
 ];
 
@@ -897,7 +1011,7 @@ export function runMigrationsOn(targetDb, options = {}) {
     if (appliedStmt.get(migration.version)) continue;
 
     if (
-      (migration.version === 3 || migration.version === 4) &&
+      migration.version >= 3 &&
       filePath &&
       filePath !== ":memory:" &&
       existsSync(filePath) &&
@@ -989,7 +1103,7 @@ export function seedInitialDataOn(targetDb) {
           "anirban",
           "anirban@stockwise.local",
           "Anirban Mukherjee",
-          "manager",
+          "admin",
           null,
           hashPassword(defaultManagerPass)
         );

@@ -1,3 +1,13 @@
+import {
+  LEGACY_UNSCOPED_STORAGE_KEYS,
+  createScopedQueueEntry,
+  filterQueueForUser,
+  getCachedItemsStorageKey,
+  getCachedSubcategoriesStorageKey,
+  getSyncQueueStorageKey,
+  processScopedSyncQueue
+} from "./syncQueueUtils.js";
+
 const DEFAULT_SUBCATEGORIES = {
   "Food & Beverage": ["Grains & Pulses", "Oils", "Sweeteners", "Beverages", "Cereal", "Spices", "Dairy & Bakery", "Snacks"],
   "Garden Supplies": ["Fertilizers & Soil", "Seeds & Bulbs", "Tools & Equipment", "Pest Control", "Pots & Planters"],
@@ -6,10 +16,7 @@ const DEFAULT_SUBCATEGORIES = {
 };
 
 const STORAGE_KEYS = {
-  apiBase: "stockwise-api-base",
-  cachedItems: "stockwise-cache-items-v1",
-  cachedSubcategories: "stockwise-cache-subcategories-v1",
-  syncQueue: "stockwise-sync-queue-v1"
+  apiBase: "stockwise-api-base"
 };
 
 const todayDate = () => new Date().toISOString().split("T")[0];
@@ -129,12 +136,57 @@ function writeJsonStorage(key, value) {
   }
 }
 
-function loadSyncQueue() {
-  state.syncQueue = readJsonStorage(STORAGE_KEYS.syncQueue, []);
+function purgeLegacyUnscopedStorage() {
+  try {
+    for (const key of LEGACY_UNSCOPED_STORAGE_KEYS) {
+      localStorage.removeItem(key);
+    }
+  } catch (_) {}
 }
 
-function saveSyncQueue() {
-  writeJsonStorage(STORAGE_KEYS.syncQueue, state.syncQueue);
+function loadSyncQueue() {
+  purgeLegacyUnscopedStorage();
+  const key = getSyncQueueStorageKey(state.user?.id);
+  if (!key) {
+    state.syncQueue = [];
+    return;
+  }
+  state.syncQueue = filterQueueForUser(readJsonStorage(key, []), state.user.id);
+}
+
+function saveSyncQueue(targetUserId = state.user?.id, entries = state.syncQueue) {
+  const key = getSyncQueueStorageKey(targetUserId);
+  if (!key) return;
+  writeJsonStorage(key, filterQueueForUser(entries, targetUserId));
+}
+
+function clearUserSessionState({ clearOfflineCaches = false } = {}) {
+  const prevUserId = state.user?.id;
+  state.authToken = null;
+  state.user = null;
+  state.items = [];
+  state.usersList = [];
+  state.selectedItem = null;
+  state.selectedDetail = null;
+  state.reconcileDraft = null;
+  state.payments = [];
+  state.syncQueue = [];
+  state.subcategories = JSON.parse(JSON.stringify(DEFAULT_SUBCATEGORIES));
+  state.page = "dashboard";
+  if (clearOfflineCaches && prevUserId) {
+    try {
+      localStorage.removeItem(getCachedItemsStorageKey(prevUserId));
+      localStorage.removeItem(getCachedSubcategoriesStorageKey(prevUserId));
+    } catch (_) {}
+  }
+}
+
+function isAdminUser(user = state.user) {
+  return Boolean(user && user.role === "admin");
+}
+
+function hasBusinessWideAccess(user = state.user) {
+  return Boolean(user && (user.role === "admin" || user.role === "manager"));
 }
 
 function normalizeApiBase(url) {
@@ -158,7 +210,7 @@ function getHealthUrl() {
 
 function visibleItems() {
   if (!state.user) return [];
-  if (state.user.role === "manager") return state.items;
+  if (hasBusinessWideAccess()) return state.items;
   return state.items.filter((item) => item.category === state.user.assignedCategory);
 }
 
@@ -236,9 +288,8 @@ async function api(path, options = {}) {
     const err = new Error(payload?.error || `Request failed (${response.status})`);
     err.status = response.status;
     err.code = payload?.code;
-    if (response.status === 401 && path !== "/auth/login" && path !== "/auth/setup") {
-      state.authToken = null;
-      state.user = null;
+    if (response.status === 401 && path !== "/auth/login" && path !== "/auth/setup" && !state.syncing) {
+      clearUserSessionState();
       render();
     }
     throw err;
@@ -247,56 +298,52 @@ async function api(path, options = {}) {
 }
 
 function queueOfflineMutation({ type, method, path, body, label, idempotencyKey = null }) {
-  state.syncQueue.push({
-    id: `Q-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
-    idempotencyKey: idempotencyKey || createIdempotencyKey(),
-    type,
-    method,
-    path,
-    body,
-    label,
-    createdAt: new Date().toISOString(),
-    lastError: null
-  });
+  if (!state.user?.id) {
+    throw new Error("Sign in before queueing offline changes.");
+  }
+  state.syncQueue.push(
+    createScopedQueueEntry({
+      ownerUserId: state.user.id,
+      idempotencyKey: idempotencyKey || createIdempotencyKey(),
+      type,
+      method,
+      path,
+      body,
+      label
+    })
+  );
   saveSyncQueue();
 }
 
 async function flushSyncQueue() {
-  if (state.syncing || !state.authToken || state.syncQueue.length === 0) return;
+  const activeUserId = state.user?.id;
+  if (state.syncing || !state.authToken || !activeUserId || state.syncQueue.length === 0) return;
   state.syncing = true;
   render();
 
-  let syncedCount = 0;
-  const remaining = [];
-
-  for (let i = 0; i < state.syncQueue.length; i += 1) {
-    const rawEntry = state.syncQueue[i];
-    const entry = rawEntry.idempotencyKey
-      ? rawEntry
-      : { ...rawEntry, idempotencyKey: createIdempotencyKey() };
-    state.syncQueue[i] = entry;
-    saveSyncQueue();
-
-    try {
-      await api(entry.path, {
+  const { syncedCount, remaining, sessionExpired } = await processScopedSyncQueue({
+    queue: state.syncQueue,
+    activeUserId,
+    generateIdempotencyKey: createIdempotencyKey,
+    sendRequest: (entry) =>
+      api(entry.path, {
         method: entry.method,
         body: JSON.stringify(entry.body),
         idempotencyKey: entry.idempotencyKey
-      });
-      syncedCount += 1;
-    } catch (err) {
-      if (err.isNetworkError) {
-        remaining.push(...state.syncQueue.slice(i));
-        break;
-      }
-      remaining.push({ ...entry, lastError: err.message });
-    }
+      })
+  });
+
+  saveSyncQueue(activeUserId, remaining);
+  state.syncing = false;
+
+  if (sessionExpired) {
+    clearUserSessionState();
+    render();
+    showToast("Session expired. Sign in again as the same user to finish syncing.");
+    return;
   }
 
   state.syncQueue = remaining;
-  saveSyncQueue();
-  state.syncing = false;
-
   if (syncedCount > 0) {
     await refreshAppData().catch(() => {});
     showToast(`Synced ${syncedCount} offline action${syncedCount > 1 ? "s" : ""}`);
@@ -307,25 +354,32 @@ async function flushSyncQueue() {
 }
 
 async function refreshAppData() {
-  if (!state.authToken) return;
+  if (!state.authToken || !state.user?.id) return;
+  const userId = state.user.id;
+  const cachedItemsKey = getCachedItemsStorageKey(userId);
+  const cachedSubKey = getCachedSubcategoriesStorageKey(userId);
   try {
     const [items, subs] = await Promise.all([
       api("/items"),
       api("/subcategories").catch(() => null)
     ]);
     state.items = items;
-    writeJsonStorage(STORAGE_KEYS.cachedItems, items);
+    if (cachedItemsKey) writeJsonStorage(cachedItemsKey, items);
     if (subs) {
       state.subcategories = subs;
-      writeJsonStorage(STORAGE_KEYS.cachedSubcategories, subs);
+      if (cachedSubKey) writeJsonStorage(cachedSubKey, subs);
     }
-    if (state.user?.role === "manager") {
+    if (isAdminUser()) {
       state.usersList = await api("/users").catch(() => []);
+    } else {
+      state.usersList = [];
     }
   } catch (err) {
     if (err.isNetworkError) {
-      state.items = readJsonStorage(STORAGE_KEYS.cachedItems, state.items);
-      state.subcategories = readJsonStorage(STORAGE_KEYS.cachedSubcategories, state.subcategories);
+      state.items = cachedItemsKey ? readJsonStorage(cachedItemsKey, state.items) : state.items;
+      state.subcategories = cachedSubKey
+        ? readJsonStorage(cachedSubKey, state.subcategories)
+        : state.subcategories;
       showToast("Offline mode: showing cached inventory");
     } else {
       throw err;
@@ -532,8 +586,8 @@ function renderAuthScreen() {
           <div class="mobile-content">
             ${state.setupRequired ? `
               <div class="auth-card">
-                <h2>Create Manager Account</h2>
-                <p class="auth-subtitle">First-run setup: create the primary warehouse manager account to unlock Stockwise.</p>
+                <h2>Create Admin Account</h2>
+                <p class="auth-subtitle">First-run setup: create the primary Stockwise administrator account for Digante Resorts.</p>
                 <form id="setup-form">
                   <div class="field" style="margin-bottom:12px">
                     <label>Full Name *</label>
@@ -545,13 +599,13 @@ function renderAuthScreen() {
                   </div>
                   <div class="field" style="margin-bottom:12px">
                     <label>Email *</label>
-                    <input id="setup-email" type="email" placeholder="manager@company.com" required />
+                    <input id="setup-email" type="email" placeholder="admin@diganteresorts.com" required />
                   </div>
                   <div class="field" style="margin-bottom:16px">
-                    <label>Password (min 8 characters) *</label>
+                    <label>Password (8+ chars, upper, lower, number/symbol) *</label>
                     <input id="setup-password" type="password" minlength="8" required />
                   </div>
-                  <button type="submit" class="button primary" style="width:100%">Create Manager & Continue</button>
+                  <button type="submit" class="button primary" style="width:100%">Create Admin & Continue</button>
                 </form>
               </div>
             ` : `
@@ -637,7 +691,7 @@ function dashboardPage() {
       <div class="stat-card">
         <span class="stat-label">Active categories</span>
         <strong class="stat-value">${categories}</strong>
-        <div class="stat-note">${state.user.role === "manager" ? "Manager visibility" : esc(state.user.assignedCategory || "Category scope")}</div>
+        <div class="stat-note">${isAdminUser() ? "Admin visibility" : hasBusinessWideAccess() ? "Manager visibility" : esc(state.user.assignedCategory || "Category scope")}</div>
       </div>
     </div>
 
@@ -683,8 +737,8 @@ function mobileItemRow(item) {
 
 function intakePage() {
   const draft = state.intakeDraft;
-  const isManager = state.user.role === "manager";
-  const categoryOptions = isManager
+  const canManageCatalog = hasBusinessWideAccess();
+  const categoryOptions = canManageCatalog
     ? Object.keys(state.subcategories)
     : [state.user.assignedCategory || state.intakeCategory];
   const activeSubs = state.subcategories[state.intakeCategory] || [];
@@ -763,21 +817,21 @@ function intakePage() {
           </div>
           <div class="field">
             <label>Recorded By</label>
-            <input value="${esc(state.user.fullName)} (${isManager ? "Manager" : esc(state.user.assignedCategory || "Category User")})" disabled style="background:#f8faf9">
+            <input value="${esc(state.user.fullName)} (${isAdminUser() ? "Admin" : canManageCatalog ? "Manager" : esc(state.user.assignedCategory || "Category User")})" disabled style="background:#f8faf9">
           </div>
 
           <div class="field">
             <label>Category *</label>
-            <select name="category" id="intake-category-select" required ${isManager ? "" : "disabled"}>
+            <select name="category" id="intake-category-select" required ${canManageCatalog ? "" : "disabled"}>
               ${categoryOptions.map((cat) => `<option value="${esc(cat)}" ${state.intakeCategory === cat ? "selected" : ""}>${esc(cat)}</option>`).join("")}
             </select>
-            ${!isManager ? `<input type="hidden" name="category" value="${esc(state.intakeCategory)}" />` : ""}
+            ${!canManageCatalog ? `<input type="hidden" name="category" value="${esc(state.intakeCategory)}" />` : ""}
           </div>
 
           <div class="field">
             <div class="subcat-label-row">
               <label style="margin:0">Subcategory *</label>
-              ${isManager ? `
+              ${canManageCatalog ? `
                 <button type="button" class="subcat-manage-btn" id="toggle-subcat-creator">
                   ${state.showSubcatCreator ? "✕ Close" : "⚙ + Add Subcategory"}
                 </button>
@@ -787,7 +841,7 @@ function intakePage() {
               ${activeSubs.map((sub) => `<option value="${esc(sub)}" ${state.intakeSubcategory === sub ? "selected" : ""}>${esc(sub)}</option>`).join("")}
             </select>
 
-            ${state.showSubcatCreator && isManager ? `
+            ${state.showSubcatCreator && canManageCatalog ? `
               <div class="subcat-creator-box">
                 <input id="new-subcat-input" placeholder="New subcategory name..." style="min-height:36px;padding:4px 8px;font-size:12px;flex:1" />
                 <button type="button" class="button primary" id="save-new-subcat-btn" style="min-height:36px;padding:4px 10px;font-size:12px">Save</button>
@@ -1128,7 +1182,12 @@ function reconciliationPage() {
 }
 
 function accountPage() {
-  const isManager = state.user.role === "manager";
+  const isAdmin = isAdminUser();
+  const roleLabel = isAdmin
+    ? "Administrator"
+    : state.user.role === "manager"
+      ? "Warehouse Manager"
+      : `Category User (${esc(state.user.assignedCategory)})`;
   const categoryOptions = Object.keys(state.subcategories);
 
   return `
@@ -1136,7 +1195,7 @@ function accountPage() {
       <div class="detail-header">
         <div>
           <h2>${esc(state.user.fullName)}</h2>
-          <p>${esc(state.user.username)} · ${esc(state.user.email)} · ${isManager ? "Warehouse Manager" : `Category User (${esc(state.user.assignedCategory)})`}</p>
+          <p>${esc(state.user.username)} · ${esc(state.user.email)} · ${roleLabel}</p>
         </div>
         <button type="button" class="button danger" id="logout-btn">Sign Out</button>
       </div>
@@ -1178,19 +1237,23 @@ function accountPage() {
       `).join("")}
     </div>
 
-    ${isManager ? `
+    ${isAdmin ? `
       <div class="panel">
-        <h3 style="margin-bottom:12px">Team Accounts (Manager Only)</h3>
+        <h3 style="margin-bottom:12px">Team Accounts (Admin Only)</h3>
         <div style="margin-bottom:16px">
-          ${state.usersList.map((u) => `
+          ${state.usersList.map((u) => {
+            const uRole = u.role === "admin" ? "Admin" : u.role === "manager" ? "Manager" : "Category User";
+            const uScope = u.role === "category_user" ? `Category: ${esc(u.assignedCategory || "-")}` : uRole;
+            return `
             <div class="movement-row">
               <div>
-                <strong>${esc(u.fullName)}</strong> (${esc(u.username)})
-                <div style="font-size:11px;color:var(--muted)">${esc(u.email)} · ${u.role === "manager" ? "Manager" : `Category: ${esc(u.assignedCategory || "-")}`}</div>
+                <strong>${esc(u.fullName)}</strong> (${esc(u.username)})${u.isActive === false ? ' <span style="color:var(--danger);font-size:11px">[Deactivated]</span>' : ""}
+                <div style="font-size:11px;color:var(--muted)">${esc(u.email)} · ${uScope}</div>
               </div>
-              <span class="badge ${u.role === "manager" ? "reconciled" : "review"}">${u.role === "manager" ? "Manager" : "Category User"}</span>
+              <span class="badge ${u.role === "category_user" ? "review" : "reconciled"}">${uRole}</span>
             </div>
-          `).join("")}
+          `;
+          }).join("")}
         </div>
 
         <h4 style="margin:0 0 10px;font-size:13.5px">Add New Team Member</h4>
@@ -1209,7 +1272,7 @@ function accountPage() {
               <input id="new-user-email" type="email" required />
             </div>
             <div class="field">
-              <label>Password (min 8 chars) *</label>
+              <label>Password (8+ chars, upper, lower, number/symbol) *</label>
               <input id="new-user-password" type="password" minlength="8" required />
             </div>
             <div class="field">
@@ -1217,6 +1280,7 @@ function accountPage() {
               <select id="new-user-role">
                 <option value="category_user">Category User</option>
                 <option value="manager">Manager</option>
+                <option value="admin">Admin</option>
               </select>
             </div>
             <div class="field">
@@ -1316,7 +1380,7 @@ function stopVoiceRecording() {
 function applyAiIntakeFields(result) {
   if (result.description) state.intakeDraft.description = result.description;
   if (
-    state.user?.role === "manager" &&
+    hasBusinessWideAccess() &&
     result.category &&
     state.subcategories[result.category]
   ) {
@@ -1526,6 +1590,7 @@ function bindEvents() {
       state.user = res.user;
       state.setupRequired = false;
       state.page = "dashboard";
+      loadSyncQueue();
       await refreshAppData();
       render();
       showToast(`Welcome, ${res.user.fullName}`);
@@ -1546,6 +1611,7 @@ function bindEvents() {
       state.authToken = res.token;
       state.user = res.user;
       state.page = "dashboard";
+      loadSyncQueue();
       await refreshAppData();
       render();
       if (state.syncQueue.length > 0) {
@@ -1578,14 +1644,7 @@ function bindEvents() {
     try {
       await api("/auth/logout", { method: "POST" }).catch(() => {});
     } finally {
-      state.authToken = null;
-      state.user = null;
-      state.items = [];
-      state.usersList = [];
-      state.selectedItem = null;
-      state.selectedDetail = null;
-      state.reconcileDraft = null;
-      state.page = "dashboard";
+      clearUserSessionState({ clearOfflineCaches: true });
       render();
       showToast("Signed out");
     }
@@ -1815,7 +1874,8 @@ function bindEvents() {
         idempotencyKey
       });
       state.items.unshift(created);
-      writeJsonStorage(STORAGE_KEYS.cachedItems, state.items);
+      const cachedItemsKey = getCachedItemsStorageKey(state.user?.id);
+      if (cachedItemsKey) writeJsonStorage(cachedItemsKey, state.items);
       state.intakeImage = null;
       state.intakeDraft = getDefaultDraft(state.intakeCategory);
       state.page = "selection";

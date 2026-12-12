@@ -67,7 +67,8 @@ const NAMESPACES = [
   "stockMovements",
   "purchaseInvoices",
   "idempotency",
-  "operationJournal"
+  "operationJournal",
+  "auditLogs"
 ];
 
 function buildNamespaceProxy(namespace) {

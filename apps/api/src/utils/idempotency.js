@@ -34,14 +34,18 @@ export function hashIdempotencyPayload(method, path, body) {
   return createHash("sha256").update(canonical).digest("hex");
 }
 
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
+
 export function extractIdempotencyKey(req) {
   const headerVal = typeof req.get === "function" ? req.get("Idempotency-Key") : undefined;
   const raw = headerVal !== undefined ? headerVal : req.body?.idempotencyKey;
   if (raw === undefined || raw === null) return null;
   const trimmed = String(raw).trim();
   if (!trimmed) return null;
-  if (trimmed.length > 128) {
-    throw new ValidationError("Idempotency-Key must be 128 characters or fewer");
+  if (!IDEMPOTENCY_KEY_RE.test(trimmed)) {
+    throw new ValidationError(
+      "Idempotency-Key must be 1-128 characters using only letters, numbers, and . _ : / -"
+    );
   }
   return trimmed;
 }

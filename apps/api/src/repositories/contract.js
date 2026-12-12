@@ -3,14 +3,17 @@ export const REPOSITORY_CONTRACT = Object.freeze({
   health: ["ping"],
   users: [
     "count",
+    "countByRole",
     "findById",
     "findByIdentifier",
     "listAll",
     "create",
+    "update",
     "purgeExpiredSessions",
     "createSession",
     "findSessionWithUser",
-    "deleteSession"
+    "deleteSession",
+    "deleteSessionsByUserId"
   ],
   categories: [
     "exists",
@@ -45,7 +48,8 @@ export const REPOSITORY_CONTRACT = Object.freeze({
     "markCompensationFailed",
     "findById",
     "listByStatus"
-  ]
+  ],
+  auditLogs: ["record", "list"]
 });
 
 export function assertRepositoryContract(repos, adapterName = "unknown") {

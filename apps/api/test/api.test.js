@@ -20,6 +20,11 @@ import { createPurchasingService } from "../src/services/purchasingService.js";
 import { MOVEMENT_TYPES, createStockMovementService } from "../src/services/stockMovementService.js";
 import { createSupplierService } from "../src/services/supplierService.js";
 import { createMediaStorage } from "../src/storage/mediaStorage.js";
+import {
+  createScopedQueueEntry,
+  filterQueueForUser,
+  processScopedSyncQueue
+} from "../../web/syncQueueUtils.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "../../..");
@@ -32,23 +37,25 @@ const baseUrl = `http://127.0.0.1:${testPort}`;
 
 let serverProc = null;
 
-async function startServer() {
+async function startServer(extraEnv = {}, targetPort = testPort, targetBaseUrl = baseUrl) {
   const child = spawn("node", [serverEntry], {
     cwd: repoRoot,
     env: {
       ...process.env,
-      PORT: String(testPort),
+      PORT: String(targetPort),
       DB_PATH: testDbPath,
       GEMINI_API_KEY: "",
       DEFAULT_MANAGER_PASSWORD: "",
-      DEFAULT_USER_PASSWORD: ""
+      DEFAULT_USER_PASSWORD: "",
+      AUTH_RATE_LIMIT_MAX: "50",
+      ...extraEnv
     },
     stdio: ["ignore", "pipe", "pipe"]
   });
 
   for (let i = 0; i < 40; i += 1) {
     try {
-      const res = await fetch(`${baseUrl}/health`);
+      const res = await fetch(`${targetBaseUrl}/health`);
       if (res.ok) return child;
     } catch (_) {}
     await new Promise((r) => setTimeout(r, 150));
@@ -74,8 +81,8 @@ async function stopServer(child) {
   });
 }
 
-async function apiReq(path, opts = {}) {
-  const res = await fetch(`${baseUrl}${path}`, {
+async function apiReq(path, opts = {}, targetBaseUrl = baseUrl) {
+  const res = await fetch(`${targetBaseUrl}${path}`, {
     ...opts,
     headers: {
       "Content-Type": "application/json",
@@ -87,12 +94,16 @@ async function apiReq(path, opts = {}) {
   try {
     json = JSON.parse(text);
   } catch (_) {}
-  return { status: res.status, json, text };
+  return { status: res.status, json, text, headers: res.headers };
 }
 
 describe("Stockwise Data Model, Migration & API Integration Suite", () => {
+  let adminToken = "";
   let managerToken = "";
   let categoryUserToken = "";
+  let adminUserId = "";
+  let managerUserId = "";
+  let categoryUserId = "";
   let createdFoodItemId = "";
   let secondFoodItemId = "";
   let createdMaintItemId = "";
@@ -120,7 +131,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     const migrations = db.prepare("SELECT version FROM schema_migrations ORDER BY version").all();
     assert.deepEqual(
       migrations.map((m) => m.version),
-      [1, 2, 3, 4]
+      [1, 2, 3, 4, 5]
     );
     const tables = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -133,10 +144,17 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
       "payments",
       "stock_movements",
       "idempotency_keys",
-      "operation_journal"
+      "operation_journal",
+      "audit_logs"
     ]) {
       assert.ok(tables.includes(requiredTable), `Missing table: ${requiredTable}`);
     }
+    const triggers = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+      .all()
+      .map((r) => r.name);
+    assert.ok(triggers.includes("trg_audit_logs_no_update"));
+    assert.ok(triggers.includes("trg_audit_logs_no_delete"));
     const count = db.prepare("SELECT COUNT(*) AS count FROM inventory_items").get().count;
     assert.equal(count, 7);
     db.close();
@@ -318,7 +336,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     wrapper.close();
   });
 
-  test("First-run manager setup and session authentication flow", async () => {
+  test("First-run admin setup, user creation (manager & category_user), and session authentication flow", async () => {
     const unauth = await apiReq("/api/items");
     assert.equal(unauth.status, 401);
 
@@ -329,46 +347,70 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     const setup = await apiReq("/api/auth/setup", {
       method: "POST",
       body: JSON.stringify({
-        username: "anirban_mgr",
-        email: "anirban@test.local",
-        fullName: "Anirban Mukherjee",
-        password: "ManagerPassword#2026"
+        username: "digante_admin",
+        email: "admin@diganteresorts.test",
+        fullName: "Digante Admin",
+        password: "AdminPassword#2026"
       })
     });
     assert.equal(setup.status, 201);
-    assert.equal(setup.json.user.role, "manager");
-    managerToken = setup.json.token;
+    assert.equal(setup.json.user.role, "admin");
+    adminToken = setup.json.token;
+    adminUserId = setup.json.user.id;
 
     const repeatSetup = await apiReq("/api/auth/setup", {
       method: "POST",
       body: JSON.stringify({
-        username: "other_mgr",
+        username: "other_admin",
         email: "other@test.local",
         fullName: "Other",
-        password: "ManagerPassword#2026"
+        password: "AdminPassword#2026"
       })
     });
     assert.equal(repeatSetup.status, 409);
 
     const badLogin = await apiReq("/api/auth/login", {
       method: "POST",
-      body: JSON.stringify({ identifier: "anirban_mgr", password: "wrong-password" })
+      body: JSON.stringify({ identifier: "digante_admin", password: "wrong-password" })
     });
     assert.equal(badLogin.status, 401);
 
+    const createMgrUser = await apiReq("/api/users", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({
+        username: "anirban_mgr",
+        email: "anirban@test.local",
+        fullName: "Anirban Mukherjee",
+        role: "manager",
+        password: "ManagerPassword#2026"
+      })
+    });
+    assert.equal(createMgrUser.status, 201);
+    assert.equal(createMgrUser.json.user.role, "manager");
+    managerUserId = createMgrUser.json.user.id;
+
+    const mgrLogin = await apiReq("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ identifier: "anirban_mgr", password: "ManagerPassword#2026" })
+    });
+    assert.equal(mgrLogin.status, 200);
+    managerToken = mgrLogin.json.token;
+
     const createCatUser = await apiReq("/api/users", {
       method: "POST",
-      headers: { Authorization: `Bearer ${managerToken}` },
+      headers: { Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         username: "riya_cat",
         email: "riya@test.local",
-        fullName: "Riya Gardener",
+        fullName: "Riya Chef",
         role: "category_user",
         assignedCategory: "Food & Beverage",
         password: "CategoryUser#2026"
       })
     });
     assert.equal(createCatUser.status, 201);
+    categoryUserId = createCatUser.json.user.id;
 
     const catLogin = await apiReq("/api/auth/login", {
       method: "POST",
@@ -657,11 +699,12 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
 
   test("Suppliers, multi-line invoices, multiple payments, multiple invoices per item, and historical line immutability", async () => {
     const catAuth = { Authorization: `Bearer ${categoryUserToken}` };
+    const mgrAuth = { Authorization: `Bearer ${managerToken}` };
 
-    // Supplier CRUD & duplicate conflict
+    // Supplier CRUD & duplicate conflict (Manager/Admin authorized; category_user denied)
     const createSup = await apiReq("/api/suppliers", {
       method: "POST",
-      headers: catAuth,
+      headers: mgrAuth,
       body: JSON.stringify({
         name: "Eastern Agro Distributors",
         contactPerson: "S. Sen",
@@ -677,14 +720,14 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
 
     const dupSup = await apiReq("/api/suppliers", {
       method: "POST",
-      headers: catAuth,
+      headers: mgrAuth,
       body: JSON.stringify({ name: "  eastern agro distributors " })
     });
     assert.equal(dupSup.status, 409);
 
     const updateSup = await apiReq(`/api/suppliers/${createdSupplierId}`, {
       method: "PUT",
-      headers: catAuth,
+      headers: mgrAuth,
       body: JSON.stringify({ phone: "+91-9830000002" })
     });
     assert.equal(updateSup.status, 200);
@@ -694,7 +737,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     const multiInvNumber = `INV-MULTI-${Date.now()}`;
     const createInv = await apiReq("/api/invoices", {
       method: "POST",
-      headers: catAuth,
+      headers: mgrAuth,
       body: JSON.stringify({
         invoiceNumber: multiInvNumber,
         invoiceDate: "2026-12-12",
@@ -744,7 +787,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     // Reject overpayment on invoice
     const overpay = await apiReq(`/api/invoices/${multiLineInvoiceId}/payments`, {
       method: "POST",
-      headers: catAuth,
+      headers: mgrAuth,
       body: JSON.stringify({
         paymentDate: "2026-12-12",
         paymentMethod: "UPI",
@@ -757,7 +800,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     // Add second payment to settle invoice
     const secondPay = await apiReq(`/api/invoices/${multiLineInvoiceId}/payments`, {
       method: "POST",
-      headers: catAuth,
+      headers: mgrAuth,
       body: JSON.stringify({
         paymentDate: "2026-12-12",
         paymentMethod: "UPI",
@@ -909,7 +952,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
       [1, 2, 3]
     );
 
-    runMigrationsOn(wrapper, { filePath: v3DbPath });
+    runMigrationsOn(wrapper, { maxVersion: 4, filePath: v3DbPath });
     assert.ok(existsSync(`${v3DbPath}.pre-v4.bak`), "Expected .pre-v4.bak safety backup file");
 
     const itemRow = wrapper.prepare("SELECT version FROM inventory_items WHERE id = 'ITM-001'").get();
@@ -924,7 +967,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     assert.equal(v3Tables.includes("idempotency_keys"), false);
     assert.equal(v3Tables.includes("operation_journal"), false);
 
-    runMigrationsOn(wrapper, { filePath: v3DbPath });
+    runMigrationsOn(wrapper, { maxVersion: 4, filePath: v3DbPath });
     assert.deepEqual(
       wrapper.prepare("SELECT version FROM schema_migrations ORDER BY version").all().map((r) => r.version),
       [1, 2, 3, 4]
@@ -1447,5 +1490,642 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     assert.equal(failedCompEntries.length, 1);
     // Item quantity still rolled back by item undo step, while movement delete failed and was flagged
     assert.equal(store.inventory_items[0].quantity, 10);
+  });
+
+  test("Batch 3: Unauthenticated protection, security headers, malformed JSON, uniform login errors, and password policy", async () => {
+    // 1. All protected GET & mutation routes reject unauthenticated access (401)
+    for (const [method, path, body] of [
+      ["GET", "/api/items"],
+      ["GET", `/api/items/${createdFoodItemId}`],
+      ["GET", "/api/suppliers"],
+      ["GET", "/api/invoices"],
+      ["GET", "/api/users"],
+      ["GET", "/api/audit-logs"],
+      ["GET", "/api/subcategories"],
+      ["POST", "/api/items", { description: "x" }],
+      ["POST", "/api/suppliers", { name: "x" }],
+      ["POST", "/api/invoices", { invoiceNumber: "x" }],
+      ["POST", "/api/users", { username: "x" }],
+      ["POST", "/api/ai/analyze-image", { imageData: "AAAA" }]
+    ]) {
+      const r = await apiReq(path, {
+        method,
+        ...(body ? { body: JSON.stringify(body) } : {})
+      });
+      assert.equal(r.status, 401, `Expected 401 on unauthenticated ${method} ${path}, got ${r.status}`);
+    }
+
+    // 2. Security headers & Cache-Control: no-store on API responses
+    const adminAuth = { Authorization: `Bearer ${adminToken}` };
+    const hdrRes = await apiReq("/api/items", { headers: adminAuth });
+    assert.equal(hdrRes.status, 200);
+    assert.equal(hdrRes.headers.get("x-powered-by"), null);
+    assert.equal(hdrRes.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(hdrRes.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+    assert.ok((hdrRes.headers.get("cache-control") || "").includes("no-store"));
+
+    const htmlRes = await fetch(`${baseUrl}/`);
+    assert.equal(htmlRes.headers.get("x-content-type-options"), "nosniff");
+    assert.ok((htmlRes.headers.get("content-security-policy") || "").includes("default-src 'self'"));
+
+    // 3. Malformed JSON returns 400 INVALID_JSON instead of 500
+    const badJsonRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{bad-json"
+    });
+    assert.equal(badJsonRes.status, 400);
+    const badJsonBody = await badJsonRes.json();
+    assert.equal(badJsonBody.code, "INVALID_JSON");
+
+    // 4. Invalid Idempotency-Key characters rejected with 400
+    const badIdem = await apiReq(`/api/items/${createdFoodItemId}/adjustments`, {
+      method: "POST",
+      headers: { ...adminAuth, "Idempotency-Key": "bad key with spaces; drop" },
+      body: JSON.stringify({ quantityDelta: 1, reason: "Idem format check" })
+    });
+    assert.equal(badIdem.status, 400);
+
+    // 5. Weak password rejected on user creation (400)
+    const weakUser = await apiReq("/api/users", {
+      method: "POST",
+      headers: adminAuth,
+      body: JSON.stringify({
+        username: "weak_pw_user",
+        email: "weak@test.local",
+        fullName: "Weak Password",
+        role: "manager",
+        password: "password123"
+      })
+    });
+    assert.equal(weakUser.status, 400);
+
+    // 6. Uniform 401 message for unknown user vs wrong password (no username enumeration)
+    const unknownLogin = await apiReq("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ identifier: "nonexistent_user_xyz", password: "WrongPassword#1" })
+    });
+    const wrongPwLogin = await apiReq("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ identifier: "digante_admin", password: "WrongPassword#1" })
+    });
+    assert.equal(unknownLogin.status, 401);
+    assert.equal(wrongPwLogin.status, 401);
+    assert.equal(unknownLogin.json.error, wrongPwLogin.json.error);
+  });
+
+  test("Batch 3: Strict RBAC (admin vs manager vs category_user), last-admin protection, user deactivation & session expiry", async () => {
+    const adminAuth = { Authorization: `Bearer ${adminToken}` };
+    const mgrAuth = { Authorization: `Bearer ${managerToken}` };
+
+    // Fresh F&B category user session
+    const fbLogin = await apiReq("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ identifier: "riya_cat", password: "CategoryUser#2026" })
+    });
+    assert.equal(fbLogin.status, 200);
+    const fbToken = fbLogin.json.token;
+    const fbAuth = { Authorization: `Bearer ${fbToken}` };
+
+    // Manager can read audit-logs & manage suppliers/invoices/subcategories, but CANNOT access /api/users*
+    assert.equal((await apiReq("/api/audit-logs", { headers: mgrAuth })).status, 200);
+    assert.equal((await apiReq("/api/users", { headers: mgrAuth })).status, 403);
+    assert.equal(
+      (
+        await apiReq("/api/users", {
+          method: "POST",
+          headers: mgrAuth,
+          body: JSON.stringify({
+            username: "rogue_admin",
+            email: "rogue@test.local",
+            fullName: "Rogue Admin",
+            role: "admin",
+            password: "RoguePassword#2026"
+          })
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (
+        await apiReq(`/api/users/${managerUserId}`, {
+          method: "PATCH",
+          headers: mgrAuth,
+          body: JSON.stringify({ role: "admin" })
+        })
+      ).status,
+      403
+    );
+
+    // Category user is blocked from /api/users*, /api/audit-logs, /api/subcategories POST, /api/suppliers write, /api/invoices write, /payments
+    assert.equal((await apiReq("/api/users", { headers: fbAuth })).status, 403);
+    assert.equal((await apiReq("/api/audit-logs", { headers: fbAuth })).status, 403);
+    assert.equal(
+      (
+        await apiReq("/api/subcategories", {
+          method: "POST",
+          headers: fbAuth,
+          body: JSON.stringify({ category: "Food & Beverage", subcategory: "Unauthorized Sub" })
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (
+        await apiReq("/api/suppliers", {
+          method: "POST",
+          headers: fbAuth,
+          body: JSON.stringify({ name: "Unauthorized Supplier" })
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (
+        await apiReq(`/api/suppliers/${createdSupplierId}`, {
+          method: "PUT",
+          headers: fbAuth,
+          body: JSON.stringify({ phone: "0000" })
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (
+        await apiReq("/api/invoices", {
+          method: "POST",
+          headers: fbAuth,
+          body: JSON.stringify({
+            invoiceNumber: `UNAUTH-INV-${Date.now()}`,
+            invoiceDate: "2026-12-12",
+            supplierId: createdSupplierId,
+            purchaseMethod: "Cash",
+            lines: [{ inventoryItemId: createdFoodItemId, invoicedQuantity: 1, unitPrice: 10 }]
+          })
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (
+        await apiReq(`/api/invoices/${multiLineInvoiceId}`, {
+          method: "PATCH",
+          headers: fbAuth,
+          body: JSON.stringify({ notes: "Tampered" })
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (
+        await apiReq(`/api/invoices/${multiLineInvoiceId}/payments`, {
+          method: "POST",
+          headers: fbAuth,
+          body: JSON.stringify({
+            paymentDate: "2026-12-12",
+            paymentMethod: "Cash",
+            paymentSource: "Till",
+            amount: 1
+          })
+        })
+      ).status,
+      403
+    );
+
+    // Admin CANNOT demote or deactivate the sole active admin
+    const demoteLastAdmin = await apiReq(`/api/users/${adminUserId}`, {
+      method: "PATCH",
+      headers: adminAuth,
+      body: JSON.stringify({ role: "manager" })
+    });
+    assert.equal(demoteLastAdmin.status, 409);
+
+    const deactivateLastAdmin = await apiReq(`/api/users/${adminUserId}`, {
+      method: "PATCH",
+      headers: adminAuth,
+      body: JSON.stringify({ isActive: false })
+    });
+    assert.equal(deactivateLastAdmin.status, 409);
+
+    // Temporary user lifecycle: create -> login -> deactivate -> verify active session invalidated & login returns uniform 401
+    const tempCreate = await apiReq("/api/users", {
+      method: "POST",
+      headers: adminAuth,
+      body: JSON.stringify({
+        username: "temp_hk_user",
+        email: "temphk@test.local",
+        fullName: "Temp Housekeeper",
+        role: "category_user",
+        assignedCategory: "Housekeeping",
+        password: "TempUser#2026"
+      })
+    });
+    assert.equal(tempCreate.status, 201);
+    const tempId = tempCreate.json.user.id;
+
+    const tempLogin = await apiReq("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ identifier: "temp_hk_user", password: "TempUser#2026" })
+    });
+    assert.equal(tempLogin.status, 200);
+    const tempAuth = { Authorization: `Bearer ${tempLogin.json.token}` };
+    assert.equal((await apiReq("/api/auth/me", { headers: tempAuth })).status, 200);
+
+    const deactivate = await apiReq(`/api/users/${tempId}`, {
+      method: "PATCH",
+      headers: adminAuth,
+      body: JSON.stringify({ isActive: false })
+    });
+    assert.equal(deactivate.status, 200);
+    assert.equal(deactivate.json.user.isActive, false);
+
+    // Previously issued session must be revoked immediately
+    assert.equal((await apiReq("/api/auth/me", { headers: tempAuth })).status, 401);
+
+    // Deactivated login returns uniform 401 (does NOT leak account status)
+    const deactivatedLogin = await apiReq("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ identifier: "temp_hk_user", password: "TempUser#2026" })
+    });
+    assert.equal(deactivatedLogin.status, 401);
+    assert.equal(deactivatedLogin.json.error, "Invalid username/email or password");
+
+    // Expired session rejected (401) and purged from sessions table
+    const expireLogin = await apiReq("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ identifier: "riya_cat", password: "CategoryUser#2026" })
+    });
+    assert.equal(expireLogin.status, 200);
+    const expireToken = expireLogin.json.token;
+
+    const { createHash } = await import("node:crypto");
+    const expireTokenHash = createHash("sha256").update(expireToken).digest("hex");
+
+    const db = new DatabaseSync(testDbPath);
+    db.prepare("UPDATE sessions SET expires_at = '2000-01-01T00:00:00.000Z' WHERE token_hash = ?").run(
+      expireTokenHash
+    );
+    db.close();
+
+    const expiredRes = await apiReq("/api/auth/me", {
+      headers: { Authorization: `Bearer ${expireToken}` }
+    });
+    assert.equal(expiredRes.status, 401);
+
+    const dbVerify = new DatabaseSync(testDbPath);
+    const remainingRow = dbVerify
+      .prepare("SELECT * FROM sessions WHERE token_hash = ?")
+      .get(expireTokenHash);
+    assert.equal(remainingRow, undefined);
+    dbVerify.close();
+  });
+
+  test("Batch 3: Category isolation, mixed-category invoice leak prevention, cross-category transfer guard, reversal ownership, and LIKE escaping", async () => {
+    const mgrAuth = { Authorization: `Bearer ${managerToken}` };
+    const fbLogin = await apiReq("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ identifier: "riya_cat", password: "CategoryUser#2026" })
+    });
+    assert.equal(fbLogin.status, 200);
+    const fbAuth = { Authorization: `Bearer ${fbLogin.json.token}` };
+
+    // 1. F&B category user cannot view, edit, adjust, transfer, or reconcile Maintenance item
+    assert.equal((await apiReq(`/api/items/${createdMaintItemId}`, { headers: fbAuth })).status, 403);
+    assert.equal((await apiReq(`/api/items/${createdMaintItemId}/movements`, { headers: fbAuth })).status, 403);
+    assert.equal(
+      (
+        await apiReq(`/api/items/${createdMaintItemId}`, {
+          method: "PATCH",
+          headers: fbAuth,
+          body: JSON.stringify({ notes: "Cross-category hijack" })
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (
+        await apiReq(`/api/items/${createdMaintItemId}/adjustments`, {
+          method: "POST",
+          headers: fbAuth,
+          body: JSON.stringify({ quantityDelta: -1, reason: "Unauthorized adj" })
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (
+        await apiReq(`/api/items/${createdMaintItemId}/transfer`, {
+          method: "POST",
+          headers: fbAuth,
+          body: JSON.stringify({ destinationLocation: "Store Room A", quantity: 1, reason: "Unauthorized" })
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (
+        await apiReq(`/api/items/${createdMaintItemId}/reconciliation`, {
+          method: "POST",
+          headers: fbAuth,
+          body: JSON.stringify({
+            invoiceNumber: `UNAUTH-REC-${Date.now()}`,
+            invoiceDate: "2026-12-12",
+            supplier: "Bad Vendor",
+            purchaseMethod: "Cash",
+            totalAmount: 10,
+            status: "pending",
+            payments: []
+          })
+        })
+      ).status,
+      403
+    );
+
+    // 2. Category user cannot move an authorized item into an unauthorized category via PATCH
+    assert.equal(
+      (
+        await apiReq(`/api/items/${createdFoodItemId}`, {
+          method: "PATCH",
+          headers: fbAuth,
+          body: JSON.stringify({ category: "Maintenance", subcategory: "Plumbing" })
+        })
+      ).status,
+      403
+    );
+
+    // 3. Cross-category destinationItemId transfer probe MUST return 403 (not unit-mismatch 400)
+    const probeTransfer = await apiReq(`/api/items/${createdFoodItemId}/transfer`, {
+      method: "POST",
+      headers: fbAuth,
+      body: JSON.stringify({
+        destinationItemId: createdMaintItemId,
+        quantity: 1,
+        reason: "Cross category destination probe"
+      })
+    });
+    assert.equal(probeTransfer.status, 403);
+
+    // 4. Movement reversal ownership: Manager records movement on F&B item -> F&B user gets 403 reversing it
+    const mgrAdj = await apiReq(`/api/items/${createdFoodItemId}/adjustments`, {
+      method: "POST",
+      headers: mgrAuth,
+      body: JSON.stringify({ quantityDelta: 2, reason: "Manager audit add" })
+    });
+    assert.equal(mgrAdj.status, 201);
+    const mgrMovementId = mgrAdj.json.movement.id;
+
+    const fbReverseMgrMove = await apiReq(`/api/movements/${mgrMovementId}/reverse`, {
+      method: "POST",
+      headers: fbAuth,
+      body: JSON.stringify({ reason: "Attempt reverse manager movement" })
+    });
+    assert.equal(fbReverseMgrMove.status, 403);
+
+    // F&B user CAN reverse a movement they created themselves
+    const fbSelfAdj = await apiReq(`/api/items/${createdFoodItemId}/adjustments`, {
+      method: "POST",
+      headers: fbAuth,
+      body: JSON.stringify({ quantityDelta: 1, reason: "Self adjustment" })
+    });
+    assert.equal(fbSelfAdj.status, 201);
+    const fbReverseSelf = await apiReq(`/api/movements/${fbSelfAdj.json.movement.id}/reverse`, {
+      method: "POST",
+      headers: fbAuth,
+      body: JSON.stringify({ reason: "Reverse own adjustment" })
+    });
+    assert.equal(fbReverseSelf.status, 201);
+
+    // 5. Mixed-category invoice isolation across /api/invoices AND /api/items/:id
+    const mixedInvRes = await apiReq("/api/invoices", {
+      method: "POST",
+      headers: mgrAuth,
+      body: JSON.stringify({
+        invoiceNumber: `INV-MIXED-${Date.now()}`,
+        invoiceDate: "2026-12-12",
+        supplierId: createdSupplierId,
+        purchaseMethod: "Bank Transfer",
+        lines: [
+          { inventoryItemId: createdFoodItemId, invoicedQuantity: 2, unitPrice: 100 },
+          { inventoryItemId: createdMaintItemId, invoicedQuantity: 1, unitPrice: 950 }
+        ],
+        payments: [
+          {
+            paymentDate: "2026-12-12",
+            paymentMethod: "NEFT",
+            paymentSource: "Resort Main Bank",
+            amount: 500,
+            transactionReference: `MIXED-PAY-${Date.now()}`
+          }
+        ]
+      })
+    });
+    assert.equal(mixedInvRes.status, 201);
+    const mixedInvId = mixedInvRes.json.invoice.id;
+
+    // Manager CAN view mixed-category invoice
+    assert.equal((await apiReq(`/api/invoices/${mixedInvId}`, { headers: mgrAuth })).status, 200);
+
+    // F&B category user CANNOT view mixed-category invoice directly or in list
+    assert.equal((await apiReq(`/api/invoices/${mixedInvId}`, { headers: fbAuth })).status, 403);
+    const fbInvList = await apiReq("/api/invoices", { headers: fbAuth });
+    assert.equal(fbInvList.status, 200);
+    assert.equal(fbInvList.json.some((inv) => inv.id === mixedInvId), false);
+    assert.equal(fbInvList.json.some((inv) => inv.id === multiLineInvoiceId), true);
+
+    // F&B category user viewing createdFoodItemId MUST NOT see mixedInvId in invoices, latestInvoice, lines, or payments
+    const fbItemDetail = await apiReq(`/api/items/${createdFoodItemId}`, { headers: fbAuth });
+    assert.equal(fbItemDetail.status, 200);
+    assert.equal(fbItemDetail.json.invoices.some((inv) => inv.id === mixedInvId), false);
+    assert.notEqual(fbItemDetail.json.invoice?.id, mixedInvId);
+    assert.equal(fbItemDetail.json.lines.some((line) => line.invoiceId === mixedInvId), false);
+
+    // Manager viewing createdFoodItemId DOES see mixedInvId
+    const mgrItemDetail = await apiReq(`/api/items/${createdFoodItemId}`, { headers: mgrAuth });
+    assert.equal(mgrItemDetail.status, 200);
+    assert.equal(mgrItemDetail.json.invoices.some((inv) => inv.id === mixedInvId), true);
+
+    // 6. LIKE wildcard escaping prevents '%' or '_' from acting as wildcards
+    const wildcardSearch = await apiReq("/api/items?search=%25", { headers: fbAuth });
+    assert.equal(wildcardSearch.status, 200);
+    assert.equal(wildcardSearch.json.length, 0);
+  });
+
+  test("Batch 3: Login rate limiting (429), audit logs coverage & immutability, and migration v4 -> v5", async () => {
+    // 1. Dedicated strict rate-limiter server instance
+    const rlPort = testPort + 50;
+    const rlUrl = `http://127.0.0.1:${rlPort}`;
+    const rlProc = await startServer({ AUTH_RATE_LIMIT_MAX: "3" }, rlPort, rlUrl);
+    try {
+      for (let i = 0; i < 3; i += 1) {
+        const fail = await apiReq(
+          "/api/auth/login",
+          {
+            method: "POST",
+            body: JSON.stringify({ identifier: "digante_admin", password: "WrongPassword#1" })
+          },
+          rlUrl
+        );
+        assert.equal(fail.status, 401);
+      }
+      const blocked = await apiReq(
+        "/api/auth/login",
+        {
+          method: "POST",
+          body: JSON.stringify({ identifier: "digante_admin", password: "WrongPassword#1" })
+        },
+        rlUrl
+      );
+      assert.equal(blocked.status, 429);
+      assert.ok(Number(blocked.headers.get("retry-after")) >= 1);
+      assert.equal(blocked.json.code, "RATE_LIMITED");
+    } finally {
+      await stopServer(rlProc);
+    }
+
+    // 2. Audit logs capture auth, mutations, and 403 denials without leaking secrets
+    const adminAuth = { Authorization: `Bearer ${adminToken}` };
+    const auditRes = await apiReq("/api/audit-logs?limit=200", { headers: adminAuth });
+    assert.equal(auditRes.status, 200);
+    const logs = auditRes.json.logs;
+    assert.ok(Array.isArray(logs) && logs.length >= 10);
+
+    const opTypes = new Set(logs.map((l) => l.operationType));
+    for (const expectedOp of [
+      "AUTH_SETUP",
+      "AUTH_LOGIN_SUCCESS",
+      "AUTH_LOGIN_FAILURE",
+      "USER_CREATE",
+      "USER_UPDATE",
+      "AUTHZ_DENIED",
+      "INVOICE_CREATE",
+      "PAYMENT_RECORD",
+      "STOCK_ADJUSTMENT"
+    ]) {
+      assert.ok(opTypes.has(expectedOp), `Missing audit log operationType: ${expectedOp}`);
+    }
+
+    const serializedLogs = JSON.stringify(logs);
+    assert.equal(serializedLogs.includes("AdminPassword#2026"), false);
+    assert.equal(serializedLogs.includes("ManagerPassword#2026"), false);
+    assert.equal(serializedLogs.includes("CategoryUser#2026"), false);
+    assert.equal(serializedLogs.includes("password_hash"), false);
+
+    // No write/delete HTTP endpoints exist for audit logs
+    assert.equal(
+      (await apiReq("/api/audit-logs", { method: "POST", headers: adminAuth, body: "{}" })).status,
+      404
+    );
+    assert.equal(
+      (await apiReq("/api/audit-logs", { method: "DELETE", headers: adminAuth })).status,
+      404
+    );
+
+    // SQLite triggers reject UPDATE and DELETE directly on audit_logs
+    const db = new DatabaseSync(testDbPath);
+    const anyAuditId = logs[0].id;
+    assert.throws(() => {
+      db.prepare("UPDATE audit_logs SET status = 'tampered' WHERE id = ?").run(anyAuditId);
+    }, /append-only/);
+    assert.throws(() => {
+      db.prepare("DELETE FROM audit_logs WHERE id = ?").run(anyAuditId);
+    }, /append-only/);
+    db.close();
+
+    // 3. Migration v4 -> v5 promotes legacy usr_manager to admin, creates audit_logs + triggers, and supports rollback
+    const v4DbPath = join(tempDir, "legacy-v4.db");
+    const raw = new DatabaseSync(v4DbPath);
+    raw.exec("PRAGMA journal_mode = WAL;");
+    raw.exec("PRAGMA foreign_keys = ON;");
+    const wrapper = createDbWrapper(raw);
+    runMigrationsOn(wrapper, { maxVersion: 4, filePath: v4DbPath });
+    wrapper
+      .prepare(`
+        INSERT INTO users (id, username, email, full_name, role, assigned_category, password_hash)
+        VALUES ('usr_manager', 'legacy_mgr', 'leg@test.local', 'Legacy Manager', 'manager', NULL, 'hash')
+      `)
+      .run();
+
+    runMigrationsOn(wrapper, { filePath: v4DbPath });
+    assert.ok(existsSync(`${v4DbPath}.pre-v5.bak`), "Expected .pre-v5.bak safety backup file");
+    assert.equal(wrapper.prepare("SELECT role FROM users WHERE id = 'usr_manager'").get().role, "admin");
+    assert.deepEqual(
+      wrapper.prepare("SELECT version FROM schema_migrations ORDER BY version").all().map((r) => r.version),
+      [1, 2, 3, 4, 5]
+    );
+
+    assert.equal(rollbackLastMigration(wrapper, 5), true);
+    assert.deepEqual(
+      wrapper.prepare("SELECT version FROM schema_migrations ORDER BY version").all().map((r) => r.version),
+      [1, 2, 3, 4]
+    );
+    const v4Tables = wrapper.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name);
+    assert.equal(v4Tables.includes("audit_logs"), false);
+    wrapper.close();
+  });
+
+  test("Batch 3: Client offline sync queue scopes entries per user and halts cleanly on 401/403", async () => {
+    const entryA1 = createScopedQueueEntry({
+      ownerUserId: "usr_a",
+      idempotencyKey: "k-a-1",
+      type: "adjust_stock",
+      method: "POST",
+      path: "/items/ITM-001/adjustments",
+      body: { quantityDelta: 1, reason: "Offline A1" },
+      label: "Offline A1"
+    });
+    const entryA2 = createScopedQueueEntry({
+      ownerUserId: "usr_a",
+      idempotencyKey: "k-a-2",
+      type: "adjust_stock",
+      method: "POST",
+      path: "/items/ITM-001/adjustments",
+      body: { quantityDelta: 2, reason: "Offline A2" },
+      label: "Offline A2"
+    });
+
+    // User B signing into the same device must never see or replay User A's queue
+    assert.deepEqual(filterQueueForUser([entryA1, entryA2], "usr_b"), []);
+    const sentPathsByB = [];
+    const resB = await processScopedSyncQueue({
+      queue: [entryA1, entryA2],
+      activeUserId: "usr_b",
+      generateIdempotencyKey: () => "gen-b",
+      sendRequest: async (e) => sentPathsByB.push(e.path)
+    });
+    assert.equal(sentPathsByB.length, 0);
+    assert.equal(resB.syncedCount, 0);
+
+    // When User A's token expires mid-flush (401), flushing halts immediately & preserves remaining items
+    let callCount = 0;
+    const res401 = await processScopedSyncQueue({
+      queue: [entryA1, entryA2],
+      activeUserId: "usr_a",
+      generateIdempotencyKey: () => "gen-a",
+      sendRequest: async () => {
+        callCount += 1;
+        const err = new Error("Session expired");
+        err.status = 401;
+        throw err;
+      }
+    });
+    assert.equal(callCount, 1);
+    assert.equal(res401.sessionExpired, true);
+    assert.equal(res401.remaining.length, 2);
+    assert.match(res401.remaining[0].lastError, /Session expired/);
+
+    // 403 response marks item authBlocked so it won't loop endlessly
+    const res403 = await processScopedSyncQueue({
+      queue: [entryA1],
+      activeUserId: "usr_a",
+      generateIdempotencyKey: () => "gen-a2",
+      sendRequest: async () => {
+        const err = new Error("Insufficient permissions");
+        err.status = 403;
+        throw err;
+      }
+    });
+    assert.equal(res403.sessionExpired, false);
+    assert.equal(res403.remaining.length, 1);
+    assert.equal(res403.remaining[0].authBlocked, true);
   });
 });

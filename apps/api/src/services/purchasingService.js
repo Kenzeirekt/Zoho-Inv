@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { canAccessCategory } from "../auth.js";
+import { canAccessCategory, isBusinessWideRole } from "../auth.js";
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "../errors.js";
 import { round2 } from "../utils/math.js";
 import { MOVEMENT_TYPES } from "./stockMovementService.js";
@@ -12,11 +12,19 @@ function computePaymentSummary(totalAmount, payments) {
 
 export function createPurchasingService(repos, supplierService, stockMovementService) {
   async function assertUserCanAccessInvoiceLines(user, lines) {
-    if (user.role === "manager") return;
+    if (isBusinessWideRole(user)) return;
+    if (!Array.isArray(lines) || lines.length === 0) {
+      throw new ForbiddenError("Access denied: purchase invoice has no authorized line items");
+    }
+    const itemCache = new Map();
     for (const line of lines) {
-      const item = await repos.inventory.findById(line.inventoryItemId);
-      if (item && !canAccessCategory(user, item.category)) {
-        throw new ForbiddenError(`Access denied for item '${item.id}' in category '${item.category}'`);
+      let item = itemCache.get(line.inventoryItemId);
+      if (item === undefined) {
+        item = await repos.inventory.findById(line.inventoryItemId);
+        itemCache.set(line.inventoryItemId, item || null);
+      }
+      if (!item || !canAccessCategory(user, item.category)) {
+        throw new ForbiddenError("Access denied: invoice contains items outside your authorized category");
       }
     }
   }
@@ -158,13 +166,20 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
   async function listInvoices({ supplierId = null, status = null, search = "" } = {}, user) {
     const invoices = await repos.purchaseInvoices.list({ supplierId, status, search });
     const enriched = [];
+    const itemCache = new Map();
+    const fullAccess = isBusinessWideRole(user);
 
     for (const inv of invoices) {
       const lines = await repos.purchaseInvoices.listLinesByInvoiceId(inv.id);
-      if (user.role !== "manager") {
+      if (!fullAccess) {
+        if (!Array.isArray(lines) || lines.length === 0) continue;
         let allowed = true;
         for (const line of lines) {
-          const item = await repos.inventory.findById(line.inventoryItemId);
+          let item = itemCache.get(line.inventoryItemId);
+          if (item === undefined) {
+            item = await repos.inventory.findById(line.inventoryItemId);
+            itemCache.set(line.inventoryItemId, item || null);
+          }
           if (!item || !canAccessCategory(user, item.category)) {
             allowed = false;
             break;
@@ -430,6 +445,15 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
       }
       if (isUpdate && !existingInvoice) {
         throw new NotFoundError("No existing invoice found for this item. Use POST to create one.");
+      }
+      if (isUpdate && existingInvoice) {
+        const existingLines = await repos.purchaseInvoices.listLinesByInvoiceId(existingInvoice.id);
+        await assertUserCanAccessInvoiceLines(user, existingLines);
+        if (existingLines.length > 1) {
+          throw new ValidationError(
+            "This item is linked to a multi-line purchase invoice. Use PUT /api/invoices/:id to update it."
+          );
+        }
       }
 
       const verifiedQty =

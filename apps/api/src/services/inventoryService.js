@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { canAccessCategory } from "../auth.js";
+import { canAccessCategory, isBusinessWideRole } from "../auth.js";
 import { ForbiddenError, NotFoundError, ValidationError } from "../errors.js";
 import { round2 } from "../utils/math.js";
 import { MOVEMENT_TYPES } from "./stockMovementService.js";
@@ -39,14 +39,50 @@ export function createInventoryService(repos, stockMovementService, mediaStorage
     }
     const item = await decorateItemMedia(rawItem);
 
-    const invoices = await repos.purchaseInvoices.listByItemId(item.id);
+    const rawInvoices = await repos.purchaseInvoices.listByItemId(item.id);
+    const fullAccess = isBusinessWideRole(user);
+    const linesByInvoiceId = new Map();
+    let invoices = rawInvoices;
+
+    if (!fullAccess) {
+      const itemCache = new Map();
+      const filteredInvoices = [];
+      for (const inv of rawInvoices) {
+        const invLines = await repos.purchaseInvoices.listLinesByInvoiceId(inv.id);
+        linesByInvoiceId.set(inv.id, invLines);
+        if (!Array.isArray(invLines) || invLines.length === 0) continue;
+        let allAllowed = true;
+        for (const line of invLines) {
+          let lineItem = itemCache.get(line.inventoryItemId);
+          if (lineItem === undefined) {
+            lineItem = await repos.inventory.findById(line.inventoryItemId);
+            itemCache.set(line.inventoryItemId, lineItem || null);
+          }
+          if (!lineItem || !canAccessCategory(user, lineItem.category)) {
+            allAllowed = false;
+            break;
+          }
+        }
+        if (allAllowed) {
+          filteredInvoices.push(inv);
+        }
+      }
+      invoices = filteredInvoices;
+    }
+
     const latestInvoice = invoices[0] || null;
-    const itemLines = await repos.purchaseInvoices.listLinesByItemId(item.id);
+    const rawItemLines = await repos.purchaseInvoices.listLinesByItemId(item.id);
+    const allowedInvoiceIds = new Set(invoices.map((inv) => inv.id));
+    const itemLines = fullAccess
+      ? rawItemLines
+      : rawItemLines.filter((line) => allowedInvoiceIds.has(line.invoiceId));
 
     let invoiceCompat = null;
     let payments = [];
     if (latestInvoice) {
-      const latestInvoiceLines = await repos.purchaseInvoices.listLinesByInvoiceId(latestInvoice.id);
+      const latestInvoiceLines =
+        linesByInvoiceId.get(latestInvoice.id) ||
+        (await repos.purchaseInvoices.listLinesByInvoiceId(latestInvoice.id));
       const matchingLine =
         latestInvoiceLines.find((l) => l.inventoryItemId === item.id) || latestInvoiceLines[0] || null;
       payments = await repos.purchaseInvoices.listPaymentsByInvoiceId(latestInvoice.id);
@@ -204,7 +240,12 @@ export function createInventoryService(repos, stockMovementService, mediaStorage
       quantity: payload.quantity,
       reason: payload.reason,
       referenceId: payload.referenceId || null,
-      createdBy: user.id
+      createdBy: user.id,
+      assertDestinationAccess: (destItem) => {
+        if (!canAccessCategory(user, destItem.category)) {
+          throw new ForbiddenError("Access denied: destination item is outside your authorized category");
+        }
+      }
     });
   }
 
@@ -240,7 +281,12 @@ export function createInventoryService(repos, stockMovementService, mediaStorage
         quantity: transferQty,
         reason: payload.reason,
         referenceId: payload.referenceId || null,
-        createdBy: user.id
+        createdBy: user.id,
+        assertDestinationAccess: (destItem) => {
+          if (!canAccessCategory(user, destItem.category)) {
+            throw new ForbiddenError("Access denied: destination item is outside your authorized category");
+          }
+        }
       });
       return {
         item: transfer.sourceItem,

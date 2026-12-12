@@ -43,3 +43,10 @@ export class CompensationFailedError extends AppError {
     super(message, 500, "COMPENSATION_FAILED", details);
   }
 }
+
+export class RateLimitError extends AppError {
+  constructor(message = "Too many requests; please try again later", retryAfterSeconds = 60) {
+    super(message, 429, "RATE_LIMITED", { retryAfterSeconds });
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}

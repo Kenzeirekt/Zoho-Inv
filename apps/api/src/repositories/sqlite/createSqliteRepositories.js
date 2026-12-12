@@ -2,6 +2,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { ConflictError } from "../../errors.js";
 
+function escapeLikePattern(value) {
+  return String(value || "").replace(/[\\%_]/g, "\\$&");
+}
+
 function mapSupplierRow(row) {
   if (!row) return null;
   return {
@@ -200,6 +204,14 @@ export function createSqliteRepositories(db) {
     async count() {
       return runSerialized(() => db.prepare("SELECT COUNT(*) AS count FROM users").get()?.count || 0);
     },
+    async countByRole(role, { activeOnly = true } = {}) {
+      return runSerialized(() => {
+        if (activeOnly) {
+          return db.prepare("SELECT COUNT(*) AS count FROM users WHERE role = ? AND is_active = 1").get(role)?.count || 0;
+        }
+        return db.prepare("SELECT COUNT(*) AS count FROM users WHERE role = ?").get(role)?.count || 0;
+      });
+    },
     async findById(id) {
       return runSerialized(() =>
         db
@@ -228,6 +240,38 @@ export function createSqliteRepositories(db) {
             INSERT INTO users (id, username, email, full_name, role, assigned_category, password_hash)
             VALUES (?, ?, ?, ?, ?, ?, ?)
           `).run(id, username, email, fullName, role, assignedCategory ?? null, passwordHash);
+          return db
+            .prepare("SELECT id, username, email, full_name, role, assigned_category, is_active, created_at FROM users WHERE id = ?")
+            .get(id);
+        } catch (err) {
+          if (err?.message?.includes("UNIQUE constraint failed: users")) {
+            throw new ConflictError("A user with that username or email already exists");
+          }
+          throw err;
+        }
+      });
+    },
+    async update(id, fields) {
+      return runSerialized(() => {
+        const existing = db.prepare("SELECT * FROM users WHERE id = ?").get(id);
+        if (!existing) return null;
+        try {
+          db.prepare(`
+            UPDATE users
+            SET full_name = ?,
+                role = ?,
+                assigned_category = ?,
+                is_active = ?,
+                password_hash = ?
+            WHERE id = ?
+          `).run(
+            fields.fullName !== undefined ? fields.fullName : existing.full_name,
+            fields.role !== undefined ? fields.role : existing.role,
+            fields.assignedCategory !== undefined ? fields.assignedCategory : existing.assigned_category,
+            fields.isActive !== undefined ? (fields.isActive ? 1 : 0) : existing.is_active,
+            fields.passwordHash !== undefined ? fields.passwordHash : existing.password_hash,
+            id
+          );
           return db
             .prepare("SELECT id, username, email, full_name, role, assigned_category, is_active, created_at FROM users WHERE id = ?")
             .get(id);
@@ -279,6 +323,12 @@ export function createSqliteRepositories(db) {
       if (!tokenHash) return;
       return runSerialized(() => {
         db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+      });
+    },
+    async deleteSessionsByUserId(userId) {
+      if (!userId) return;
+      return runSerialized(() => {
+        db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
       });
     }
   };
@@ -356,13 +406,13 @@ export function createSqliteRepositories(db) {
             SELECT *
             FROM suppliers
             WHERE (@activeOnly = 0 OR is_active = 1)
-              AND (@query = '' OR name LIKE @like OR COALESCE(contact_person, '') LIKE @like OR COALESCE(phone, '') LIKE @like OR COALESCE(email, '') LIKE @like OR COALESCE(tax_id, '') LIKE @like)
+              AND (@query = '' OR name LIKE @like ESCAPE '\\' OR COALESCE(contact_person, '') LIKE @like ESCAPE '\\' OR COALESCE(phone, '') LIKE @like ESCAPE '\\' OR COALESCE(email, '') LIKE @like ESCAPE '\\' OR COALESCE(tax_id, '') LIKE @like ESCAPE '\\')
             ORDER BY name COLLATE NOCASE ASC
           `)
           .all({
             activeOnly: activeOnly ? 1 : 0,
             query: cleanQuery,
-            like: `%${cleanQuery}%`
+            like: `%${escapeLikePattern(cleanQuery)}%`
           });
         return rows.map(mapSupplierRow);
       });
@@ -458,14 +508,14 @@ export function createSqliteRepositories(db) {
             SELECT i.*, u.full_name AS created_by_name
             FROM inventory_items i
             LEFT JOIN users u ON u.id = i.created_by
-            WHERE (@query = '' OR i.description LIKE @like OR i.category LIKE @like OR i.subcategory LIKE @like OR i.location LIKE @like OR COALESCE(i.notes, '') LIKE @like)
+            WHERE (@query = '' OR i.description LIKE @like ESCAPE '\\' OR i.category LIKE @like ESCAPE '\\' OR i.subcategory LIKE @like ESCAPE '\\' OR i.location LIKE @like ESCAPE '\\' OR COALESCE(i.notes, '') LIKE @like ESCAPE '\\')
               AND (@status IS NULL OR i.status = @status)
               AND (@category IS NULL OR i.category = @category)
             ORDER BY i.created_at DESC, i.rowid DESC
           `)
           .all({
             query: cleanQuery,
-            like: `%${cleanQuery}%`,
+            like: `%${escapeLikePattern(cleanQuery)}%`,
             status: status || null,
             category: category || null
           });
@@ -726,14 +776,14 @@ export function createSqliteRepositories(db) {
             JOIN suppliers s ON s.id = pi.supplier_id
             WHERE (@supplierId IS NULL OR pi.supplier_id = @supplierId)
               AND (@status IS NULL OR pi.status = @status)
-              AND (@search = '' OR pi.invoice_number LIKE @like OR s.name LIKE @like OR COALESCE(pi.notes, '') LIKE @like)
+              AND (@search = '' OR pi.invoice_number LIKE @like ESCAPE '\\' OR s.name LIKE @like ESCAPE '\\' OR COALESCE(pi.notes, '') LIKE @like ESCAPE '\\')
             ORDER BY pi.invoice_date DESC, pi.created_at DESC, pi.rowid DESC
           `)
           .all({
             supplierId: supplierId || null,
             status: status || null,
             search: cleanSearch,
-            like: `%${cleanSearch}%`
+            like: `%${escapeLikePattern(cleanSearch)}%`
           });
         return rows.map(mapInvoiceRow);
       });
@@ -1211,6 +1261,95 @@ export function createSqliteRepositories(db) {
     }
   };
 
+  function mapAuditRow(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      userId: row.user_id ?? null,
+      username: row.username ?? null,
+      userRole: row.user_role ?? null,
+      operationType: row.operation_type,
+      entityType: row.entity_type ?? null,
+      entityId: row.entity_id ?? null,
+      category: row.category ?? null,
+      previousValue: row.previous_value_json ? JSON.parse(row.previous_value_json) : null,
+      newValue: row.new_value_json ? JSON.parse(row.new_value_json) : null,
+      status: row.status,
+      errorMessage: row.error_message ?? null,
+      ipAddress: row.ip_address ?? null,
+      createdAt: row.created_at
+    };
+  }
+
+  const auditLogs = {
+    async record({
+      id = `AUD-${randomUUID().slice(0, 12).toUpperCase()}`,
+      userId = null,
+      username = null,
+      userRole = null,
+      operationType,
+      entityType = null,
+      entityId = null,
+      category = null,
+      previousValue = null,
+      newValue = null,
+      status = "success",
+      errorMessage = null,
+      ipAddress = null
+    }) {
+      return runSerialized(() => {
+        db.prepare(`
+          INSERT INTO audit_logs (
+            id, user_id, username, user_role, operation_type, entity_type, entity_id,
+            category, previous_value_json, new_value_json, status, error_message, ip_address
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          id,
+          userId,
+          username,
+          userRole,
+          operationType,
+          entityType,
+          entityId,
+          category,
+          previousValue !== null && previousValue !== undefined ? JSON.stringify(previousValue) : null,
+          newValue !== null && newValue !== undefined ? JSON.stringify(newValue) : null,
+          status === "failure" ? "failure" : "success",
+          errorMessage ? String(errorMessage).slice(0, 500) : null,
+          ipAddress ? String(ipAddress).slice(0, 100) : null
+        );
+        return mapAuditRow(db.prepare("SELECT * FROM audit_logs WHERE id = ?").get(id));
+      });
+    },
+    async list({ userId = null, operationType = null, entityType = null, entityId = null, status = null, limit = 100 } = {}) {
+      return runSerialized(() => {
+        const cappedLimit = Math.min(500, Math.max(1, Number(limit || 100)));
+        const rows = db
+          .prepare(`
+            SELECT *
+            FROM audit_logs
+            WHERE (@userId IS NULL OR user_id = @userId)
+              AND (@operationType IS NULL OR operation_type = @operationType)
+              AND (@entityType IS NULL OR entity_type = @entityType)
+              AND (@entityId IS NULL OR entity_id = @entityId)
+              AND (@status IS NULL OR status = @status)
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT @limit
+          `)
+          .all({
+            userId: userId || null,
+            operationType: operationType || null,
+            entityType: entityType || null,
+            entityId: entityId || null,
+            status: status || null,
+            limit: cappedLimit
+          });
+        return rows.map(mapAuditRow);
+      });
+    }
+  };
+
   return {
     transactionManager,
     health,
@@ -1221,6 +1360,7 @@ export function createSqliteRepositories(db) {
     stockMovements,
     purchaseInvoices,
     idempotency,
-    operationJournal
+    operationJournal,
+    auditLogs
   };
 }

@@ -20,7 +20,8 @@ export const CATALYST_TABLES = Object.freeze({
   purchaseInvoiceLines: "purchase_invoice_lines",
   payments: "payments",
   idempotencyKeys: "idempotency_keys",
-  operationJournal: "operation_journal"
+  operationJournal: "operation_journal",
+  auditLogs: "audit_logs"
 });
 
 const ZCQL_PAGE_SIZE = 300;
@@ -29,7 +30,12 @@ function escapeZcqlLiteral(value) {
   if (value === null || value === undefined) return "NULL";
   if (typeof value === "number" && Number.isFinite(value)) return String(value);
   if (typeof value === "boolean") return value ? "true" : "false";
-  return `'${String(value).replace(/\\/g, "\\\\").replace(/'/g, "''")}'`;
+  return `'${String(value)
+    .replace(/\0/g, "")
+    .replace(/\\/g, "\\\\")
+    .replace(/'/g, "''")
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n")}'`;
 }
 
 /**
@@ -190,6 +196,13 @@ export function createCatalystRepositories({ getCatalystApp, tables = CATALYST_T
       const rows = await queryZcql(`SELECT COUNT(ROWID) AS total FROM ${tables.users}`);
       return Number(rows[0]?.[tables.users]?.total ?? rows[0]?.total ?? 0);
     },
+    async countByRole(role, { activeOnly = true } = {}) {
+      const activeClause = activeOnly ? " AND is_active = true" : "";
+      const rows = await queryZcql(
+        `SELECT COUNT(ROWID) AS total FROM ${tables.users} WHERE role = ${escapeZcqlLiteral(role)}${activeClause}`
+      );
+      return Number(rows[0]?.[tables.users]?.total ?? rows[0]?.total ?? 0);
+    },
     async findById(id) {
       const rows = await queryZcql(
         `SELECT * FROM ${tables.users} WHERE external_id = ${escapeZcqlLiteral(id)} LIMIT 0, 1`
@@ -233,6 +246,34 @@ export function createCatalystRepositories({ getCatalystApp, tables = CATALYST_T
       });
       registerCompensation(() => table.deleteRow(inserted.ROWID), `delete user ${user.id}`);
       return { ...inserted, id: inserted.external_id, created_at: inserted.CREATEDTIME };
+    },
+    async update(id, fields) {
+      const existing = await this.findById(id);
+      if (!existing) return null;
+      const table = getTable(tables.users);
+      await safeBeginJournalIfNeeded(txStorage.getStore());
+      const snapshot = { ...existing };
+      await table.updateRow({
+        ROWID: existing.ROWID,
+        full_name: fields.fullName !== undefined ? fields.fullName : existing.full_name,
+        role: fields.role !== undefined ? fields.role : existing.role,
+        assigned_category: fields.assignedCategory !== undefined ? fields.assignedCategory : existing.assigned_category,
+        is_active: fields.isActive !== undefined ? Boolean(fields.isActive) : Boolean(existing.is_active),
+        password_hash: fields.passwordHash !== undefined ? fields.passwordHash : existing.password_hash
+      });
+      registerCompensation(
+        () =>
+          table.updateRow({
+            ROWID: snapshot.ROWID,
+            full_name: snapshot.full_name,
+            role: snapshot.role,
+            assigned_category: snapshot.assigned_category,
+            is_active: Boolean(snapshot.is_active),
+            password_hash: snapshot.password_hash
+          }),
+        `restore user ${id}`
+      );
+      return this.findById(id);
     },
     async purgeExpiredSessions(nowIso) {
       const rows = await queryAllPaginated(
@@ -290,6 +331,18 @@ export function createCatalystRepositories({ getCatalystApp, tables = CATALYST_T
       );
       if (rows[0]?.[tables.sessions]?.ROWID) {
         await getTable(tables.sessions).deleteRow(rows[0][tables.sessions].ROWID);
+      }
+    },
+    async deleteSessionsByUserId(userId) {
+      if (!userId) return;
+      const rows = await queryAllPaginated(
+        `SELECT ROWID FROM ${tables.sessions} WHERE user_id = ${escapeZcqlLiteral(userId)}`
+      );
+      if (rows.length > 0) {
+        const table = getTable(tables.sessions);
+        for (const r of rows) {
+          await table.deleteRow(r[tables.sessions].ROWID);
+        }
       }
     }
   };
@@ -1265,6 +1318,75 @@ export function createCatalystRepositories({ getCatalystApp, tables = CATALYST_T
     }
   };
 
+  function mapCatalystAuditRow(row) {
+    if (!row) return null;
+    return {
+      id: row.external_id,
+      userId: row.user_id ?? null,
+      username: row.username ?? null,
+      userRole: row.user_role ?? null,
+      operationType: row.operation_type,
+      entityType: row.entity_type ?? null,
+      entityId: row.entity_id ?? null,
+      category: row.category ?? null,
+      previousValue: row.previous_value_json ? JSON.parse(row.previous_value_json) : null,
+      newValue: row.new_value_json ? JSON.parse(row.new_value_json) : null,
+      status: row.status,
+      errorMessage: row.error_message ?? null,
+      ipAddress: row.ip_address ?? null,
+      createdAt: row.CREATEDTIME
+    };
+  }
+
+  const auditLogs = {
+    async record({
+      id = `AUD-${randomUUID().slice(0, 12).toUpperCase()}`,
+      userId = null,
+      username = null,
+      userRole = null,
+      operationType,
+      entityType = null,
+      entityId = null,
+      category = null,
+      previousValue = null,
+      newValue = null,
+      status = "success",
+      errorMessage = null,
+      ipAddress = null
+    }) {
+      const inserted = await getTable(tables.auditLogs).insertRow({
+        external_id: id,
+        user_id: userId,
+        username,
+        user_role: userRole,
+        operation_type: operationType,
+        entity_type: entityType,
+        entity_id: entityId,
+        category,
+        previous_value_json: previousValue !== null && previousValue !== undefined ? JSON.stringify(previousValue) : null,
+        new_value_json: newValue !== null && newValue !== undefined ? JSON.stringify(newValue) : null,
+        status: status === "failure" ? "failure" : "success",
+        error_message: errorMessage ? String(errorMessage).slice(0, 500) : null,
+        ip_address: ipAddress ? String(ipAddress).slice(0, 100) : null
+      });
+      return mapCatalystAuditRow(inserted);
+    },
+    async list({ userId = null, operationType = null, entityType = null, entityId = null, status = null, limit = 100 } = {}) {
+      const clauses = [];
+      if (userId) clauses.push(`user_id = ${escapeZcqlLiteral(userId)}`);
+      if (operationType) clauses.push(`operation_type = ${escapeZcqlLiteral(operationType)}`);
+      if (entityType) clauses.push(`entity_type = ${escapeZcqlLiteral(entityType)}`);
+      if (entityId) clauses.push(`entity_id = ${escapeZcqlLiteral(entityId)}`);
+      if (status) clauses.push(`status = ${escapeZcqlLiteral(status)}`);
+      const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
+      const cappedLimit = Math.min(500, Math.max(1, Number(limit || 100)));
+      const rows = await queryZcql(
+        `SELECT * FROM ${tables.auditLogs}${where} ORDER BY CREATEDTIME DESC LIMIT 0, ${cappedLimit}`
+      );
+      return rows.map((r) => mapCatalystAuditRow(r[tables.auditLogs]));
+    }
+  };
+
   return {
     transactionManager,
     health,
@@ -1275,6 +1397,7 @@ export function createCatalystRepositories({ getCatalystApp, tables = CATALYST_T
     stockMovements,
     purchaseInvoices,
     idempotency,
-    operationJournal
+    operationJournal,
+    auditLogs
   };
 }

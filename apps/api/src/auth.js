@@ -1,8 +1,20 @@
 import { randomBytes } from "node:crypto";
+import { ForbiddenError } from "./errors.js";
 import { repositories } from "./repositories/index.js";
 import { hashSessionToken } from "./utils/crypto.js";
 
-const SESSION_TTL_HOURS = Math.max(1, Number(process.env.SESSION_TTL_HOURS || 168));
+const RAW_TTL = Number(process.env.SESSION_TTL_HOURS || 24);
+export const SESSION_TTL_HOURS = Math.min(168, Math.max(1, Number.isFinite(RAW_TTL) ? RAW_TTL : 24));
+
+export const ROLES = Object.freeze({
+  ADMIN: "admin",
+  MANAGER: "manager",
+  CATEGORY_USER: "category_user"
+});
+
+export function isBusinessWideRole(user) {
+  return Boolean(user && (user.role === ROLES.ADMIN || user.role === ROLES.MANAGER));
+}
 
 export function sanitizeUser(row) {
   if (!row) return null;
@@ -37,11 +49,18 @@ export async function revokeSession(tokenHash) {
   await repositories.users.deleteSession(tokenHash);
 }
 
+export async function revokeUserSessions(userId) {
+  if (!userId) return;
+  await repositories.users.deleteSessionsByUserId(userId);
+}
+
 export function extractBearerToken(req) {
   const header = req.headers.authorization;
   if (!header || typeof header !== "string") return null;
   const match = header.match(/^Bearer\s+(.+)$/i);
-  return match ? match[1].trim() : null;
+  const token = match ? match[1].trim() : null;
+  if (!token || token.length < 32 || token.length > 512) return null;
+  return token;
 }
 
 export async function requireAuth(req, res, next) {
@@ -64,6 +83,7 @@ export async function requireAuth(req, res, next) {
     }
 
     if (!row.is_active) {
+      await revokeSession(tokenHash);
       return res.status(403).json({ error: "Account is deactivated" });
     }
 
@@ -82,7 +102,7 @@ export function requireRole(...allowedRoles) {
       return res.status(401).json({ error: "Authentication required" });
     }
     if (!allowedRoles.includes(req.user.role)) {
-      return res.status(403).json({ error: "Insufficient permissions for this action" });
+      return next(new ForbiddenError("Insufficient permissions for this action"));
     }
     next();
   };
@@ -90,8 +110,8 @@ export function requireRole(...allowedRoles) {
 
 export function canAccessCategory(user, categoryName) {
   if (!user) return false;
-  if (user.role === "manager") return true;
-  if (user.role === "category_user") {
+  if (isBusinessWideRole(user)) return true;
+  if (user.role === ROLES.CATEGORY_USER) {
     return Boolean(user.assignedCategory && categoryName === user.assignedCategory);
   }
   return false;

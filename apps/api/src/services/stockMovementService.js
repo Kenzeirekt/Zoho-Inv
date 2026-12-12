@@ -181,7 +181,8 @@ export function createStockMovementService(repos) {
     quantity,
     reason,
     referenceId = null,
-    createdBy
+    createdBy,
+    assertDestinationAccess = null
   }) {
     const numericQty = round2(quantity);
     if (!Number.isFinite(numericQty) || numericQty <= 0) {
@@ -211,6 +212,9 @@ export function createStockMovementService(repos) {
         destItem = await repos.inventory.findById(destinationItemId);
         if (!destItem) {
           throw new NotFoundError(`Destination inventory item not found: ${destinationItemId}`);
+        }
+        if (assertDestinationAccess) {
+          await assertDestinationAccess(destItem);
         }
         if (destItem.category !== sourceItem.category) {
           throw new ValidationError("Stock transfer destination item must belong to the same category");
