@@ -283,23 +283,24 @@ export function createPostgresRepositories(pool) {
           "INSERT INTO categories (name, description) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
           [category, `${category} inventory category`]
         );
-        const existing = await query(
-          "SELECT id, name FROM subcategories WHERE category_name = $1 AND lower(name) = lower($2) LIMIT 1",
-          [category, subcategory]
+        const inserted = await query(
+          `INSERT INTO subcategories (id, category_name, name)
+           VALUES ($1, $2, $3)
+           ON CONFLICT DO NOTHING
+           RETURNING name`,
+          [`SUB-${randomUUID().slice(0, 8).toUpperCase()}`, category, subcategory]
         );
-        if (!existing.rows[0]) {
-          await query(
-            "INSERT INTO subcategories (id, category_name, name) VALUES ($1, $2, $3)",
-            [`SUB-${randomUUID().slice(0, 8).toUpperCase()}`, category, subcategory]
-          );
-        }
+        const canonical = inserted.rows[0] || (await query(
+          "SELECT name FROM subcategories WHERE category_name = $1 AND lower(name) = lower($2) LIMIT 1",
+          [category, subcategory]
+        )).rows[0];
         const list = await query(
           "SELECT name FROM subcategories WHERE category_name = $1 ORDER BY created_at ASC, id ASC",
           [category]
         );
         return {
           category, subcategories: list.rows.map((row) => row.name),
-          added: existing.rows[0]?.name || subcategory, alreadyExists: Boolean(existing.rows[0])
+          added: canonical?.name || subcategory, alreadyExists: inserted.rowCount === 0
         };
       });
     }
@@ -660,7 +661,13 @@ export function createPostgresRepositories(pool) {
         if (row.status === "completed") {
           return { state: "replay", statusCode: Number(row.response_status || 200), body: row.response_body ? JSON.parse(row.response_body) : null };
         }
-        return { state: row.status === "in_progress" ? "in_progress" : "acquired", id: row.id };
+        if (row.status === "in_progress") return { state: "in_progress" };
+        await query(
+          `UPDATE idempotency_keys SET status='in_progress', error_message=NULL,
+            updated_at=now(), expires_at=$1 WHERE id=$2`,
+          [expiresAt, row.id]
+        );
+        return { state: "acquired", id: row.id };
       });
     },
     async complete({ key, method, path, userId, responseStatus, responseBody }) {
