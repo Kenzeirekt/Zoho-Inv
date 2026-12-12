@@ -15,7 +15,8 @@ Status: Supabase project created and initial schema applied; application adapter
 
 - Project: `Stockwise` (ref: `ughsvdwnaxusnrkcgqne`), region `ap-northeast-1`, PostgreSQL 17.
 - Project status verified as `ACTIVE_HEALTHY`.
-- Initial migration `initial_stockwise_schema` applied and recorded by Supabase.
+- Initial migration `initial_stockwise_schema` applied; a separate `app_schema_migrations` ledger now records PostgreSQL baseline version 1 (`20261212192732_initial_stockwise_schema`).
+- The migration ledger was added as a follow-up migration (`20261213120000_add_migration_ledger.sql`) because the original schema was already applied before a ledger existed. Do not mark the five SQLite migration versions as individually applied; this is a PostgreSQL baseline, not a replay of SQLite migration history.
 - 13 application tables created; RLS enabled on each; direct `anon`/`authenticated` table access revoked.
 - Private Storage bucket `stockwise-media` created (5 MB image limit).
 - Schema/table and migration history were re-read after application. Supabase security/performance/health issue checks completed with no reported issues after fixing the audit trigger search path.
