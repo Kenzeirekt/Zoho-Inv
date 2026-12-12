@@ -1,6 +1,6 @@
 # Stockwise Supabase migration plan
 
-Status: preparation only. No production database has been created or migrated.
+Status: Supabase project created and initial schema applied; application adapter and deployment are still pending. No application data has been migrated and no public deployment has been made.
 
 ## Selected target
 
@@ -10,6 +10,16 @@ Status: preparation only. No production database has been created or migrated.
 - Media: Supabase Storage free tier, private bucket with API-mediated access.
 - Authentication: retain Stockwise's existing Express bearer-session authentication and password hashing. Do not enable Supabase Auth as a second identity system.
 - Business scope: one resort, Digante Resorts, Mandarmoni; one shared database with existing category-based RBAC.
+
+## Current Supabase project
+
+- Project: `Stockwise` (ref: `ughsvdwnaxusnrkcgqne`), region `ap-northeast-1`, PostgreSQL 17.
+- Project status verified as `ACTIVE_HEALTHY`.
+- Initial migration `initial_stockwise_schema` applied and recorded by Supabase.
+- 13 application tables created; RLS enabled on each; direct `anon`/`authenticated` table access revoked.
+- Private Storage bucket `stockwise-media` created (5 MB image limit).
+- Schema/table and migration history were re-read after application. Supabase security/performance/health issue checks completed with no reported issues after fixing the audit trigger search path.
+- Database contains no application rows. No credentials or connection strings are committed here.
 
 ## Repository findings
 
