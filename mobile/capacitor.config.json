@@ -9,8 +9,9 @@
   },
   "plugins": {
     "StatusBar": {
+      "overlaysWebView": false,
       "style": "DARK",
-      "backgroundColor": "#0e725b"
+      "backgroundColor": "#0d5f4c"
     },
     "Camera": {
       "presentationStyle": "fullscreen"

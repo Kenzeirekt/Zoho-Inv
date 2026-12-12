@@ -19,81 +19,21 @@ body { margin: 0; color: var(--ink); background: var(--canvas); font-family: "DM
 button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
 
-/* Simulator Control Header */
-.sim-top-nav {
-  background: #0d5f4c;
-  color: #fff;
-  padding: 12px 24px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-  border-bottom: 1px solid rgba(255,255,255,0.12);
-  z-index: 100;
-  position: relative;
-}
-.sim-brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.sim-brand strong {
-  font: 800 17px "Manrope", sans-serif;
-  letter-spacing: -0.3px;
-}
-.sim-brand small {
-  display: inline-block;
-  background: rgba(255,255,255,0.15);
-  padding: 2px 7px;
-  border-radius: 6px;
-  font-size: 11px;
-  margin-left: 6px;
-  font-weight: 600;
-}
-.sim-controls {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.mode-toggle {
-  display: inline-flex;
-  background: rgba(0,0,0,0.25);
-  border-radius: 9px;
-  padding: 3px;
-}
-.mode-toggle button {
-  border: 0;
-  background: transparent;
-  color: #c8e8dc;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 6px 12px;
-  border-radius: 7px;
-  transition: all 0.15s ease;
-  min-height: 32px;
-}
-.mode-toggle button.active {
-  background: #fff;
-  color: var(--green-dark);
-  box-shadow: 0 2px 6px rgba(0,0,0,0.15);
-}
-
-/* Simulator Canvas */
+/* App Container */
 .simulator-canvas {
-  min-height: calc(100vh - 58px);
-  padding: 28px 16px 48px;
+  min-height: 100vh;
+  padding: 24px 16px;
   display: flex;
   justify-content: center;
-  align-items: flex-start;
+  align-items: center;
   background: radial-gradient(circle at top, #e8f3ef 0%, #e0ece7 100%);
 }
 
-/* Realistic Smartphone Bezel */
+/* Smartphone Frame on Desktop Viewports */
 .mobile-device-frame {
   width: 393px;
   height: 844px;
-  max-height: calc(100vh - 110px);
+  max-height: calc(100vh - 48px);
   background: var(--canvas);
   border: 11px solid #1e293b;
   border-radius: 46px;
@@ -109,49 +49,12 @@ button { cursor: pointer; }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-/* Phone Status Bar */
-.phone-status-bar {
-  height: 44px;
-  padding: 0 22px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
+/* Clean Safe-Area Top Spacer (prevents Android status bar icons from clashing with title bar) */
+.phone-top-spacer {
+  height: 14px;
   background: #0d5f4c;
-  color: #fff;
-  font-size: 13px;
-  font-weight: 700;
-  letter-spacing: -0.2px;
-  user-select: none;
   flex-shrink: 0;
-}
-.phone-island {
-  width: 96px;
-  height: 24px;
-  background: #000;
-  border-radius: 99px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-}
-.phone-island-camera {
-  width: 9px;
-  height: 9px;
-  background: #111e2b;
-  border-radius: 50%;
-  border: 1px solid #233547;
-}
-.phone-island-sensor {
-  width: 5px;
-  height: 5px;
-  background: #0f172a;
-  border-radius: 50%;
-}
-.phone-status-icons {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
+  width: 100%;
 }
 
 /* Phone Screen Scrollable Area */
@@ -169,10 +72,11 @@ button { cursor: pointer; }
 .mobile-topbar {
   background: #0d5f4c;
   color: #fff;
-  padding: 12px 18px 16px;
+  padding: 10px 14px 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   position: sticky;
   top: 0;
   z-index: 30;
@@ -181,16 +85,36 @@ button { cursor: pointer; }
 .mobile-topbar-title {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
+  min-width: 0;
 }
 .mobile-topbar-title h2 {
-  font: 800 18px "Manrope", sans-serif;
+  font: 800 17px "Manrope", sans-serif;
   letter-spacing: -0.4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .mobile-topbar-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.mobile-role-select {
+  width: auto;
+  min-height: 32px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  font-weight: 700;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+.mobile-role-select option {
+  color: var(--ink);
+  background: #fff;
 }
 
 /* Mobile Screen Content */
@@ -199,14 +123,15 @@ button { cursor: pointer; }
   flex: 1;
 }
 
-/* Fixed Bottom Tab Bar for Mobile & Simulator */
+/* Fixed Bottom Tab Bar (3 tabs: Home, Intake, Queue) */
 .mobile-tab-bar {
-  height: 62px;
+  height: calc(62px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: env(safe-area-inset-bottom, 0px);
   background: rgba(255, 255, 255, 0.96);
   backdrop-filter: blur(12px);
   border-top: 1px solid #dce5e4;
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   align-items: center;
   flex-shrink: 0;
   position: relative;
@@ -713,14 +638,23 @@ tbody tr:hover { background: #f8fbfa; }
   .detail-header .button { width: 100%; }
   .mobile-device-frame {
     width: 100%;
-    height: calc(100vh - 60px);
+    height: 100vh;
+    height: 100dvh;
     max-height: none;
     border: 0;
     border-radius: 0;
     box-shadow: none;
   }
-  .phone-island { display: none; }
-  .phone-status-bar { height: 32px; padding: 0 14px; }
+  .phone-top-spacer {
+    height: max(env(safe-area-inset-top, 0px), 38px);
+  }
   .phone-home-indicator { display: none; }
-  .simulator-canvas { padding: 0; min-height: auto; }
+  .simulator-canvas { padding: 0; min-height: 100vh; min-height: 100dvh; }
+  .toast {
+    left: 14px;
+    right: 14px;
+    bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+    text-align: center;
+    font-size: 13px;
+  }
 }

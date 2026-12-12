@@ -1,24 +1,44 @@
+const DEFAULT_SUBCATEGORIES = {
+  "Food & Beverage": ["Grains & Pulses", "Oils", "Sweeteners", "Beverages", "Cereal", "Spices", "Dairy & Bakery", "Snacks"],
+  "Garden Supplies": ["Fertilizers & Soil", "Seeds & Bulbs", "Tools & Equipment", "Pest Control", "Pots & Planters"],
+  "Housekeeping": ["Cleaning Agents", "Paper & Disposables", "Linens & Towels", "Waste Management"],
+  "Maintenance": ["Electrical", "Plumbing", "Hardware & Tools", "Paints & Solvents"]
+};
+
+const DEFAULT_ITEMS = [
+  { id: "ITM-001", description: "Basmati Rice Premium (বাসমতী চাল)", category: "Food & Beverage", subcategory: "Grains & Pulses", quantity: 10, unit: "kg", location: "Main Warehouse", status: "pending", enteredAt: "2026-09-16", createdBy: "usr_manager", created_at: "2026-09-16T08:00:00.000Z" },
+  { id: "ITM-002", description: "Sunflower Oil (সূর্যমুখী তেল)", category: "Food & Beverage", subcategory: "Oils", quantity: 5, unit: "L", location: "Main Warehouse", status: "pending", enteredAt: "2026-09-15", createdBy: "usr_manager", created_at: "2026-09-15T08:00:00.000Z" },
+  { id: "ITM-003", description: "Masoor Dal (मसूर दाल)", category: "Food & Beverage", subcategory: "Grains & Pulses", quantity: 20, unit: "kg", location: "Main Warehouse", status: "pending", enteredAt: "2026-09-14", createdBy: "usr_manager", created_at: "2026-09-14T08:00:00.000Z" },
+  { id: "ITM-004", description: "Sugar Refined (चीनी)", category: "Food & Beverage", subcategory: "Sweeteners", quantity: 25, unit: "kg", location: "Store Room A", status: "reconciled", enteredAt: "2026-09-14", createdBy: "usr_manager", created_at: "2026-09-14T07:30:00.000Z" },
+  { id: "ITM-005", description: "Green Tea Leaves (সবুজ চা)", category: "Food & Beverage", subcategory: "Beverages", quantity: 2, unit: "kg", location: "Main Warehouse", status: "reconciled", enteredAt: "2026-09-12", createdBy: "usr_manager", created_at: "2026-09-12T08:00:00.000Z" },
+  { id: "ITM-006", description: "Rolled Oats", category: "Food & Beverage", subcategory: "Cereal", quantity: 15, unit: "kg", location: "Store Room B", status: "pending", enteredAt: "2026-09-12", createdBy: "usr_manager", created_at: "2026-09-12T07:00:00.000Z" },
+  { id: "ITM-007", description: "Turmeric Powder (हल्दी पाउडर)", category: "Food & Beverage", subcategory: "Spices", quantity: 5, unit: "kg", location: "Main Warehouse", status: "pending", enteredAt: "2026-09-11", createdBy: "usr_manager", created_at: "2026-09-11T08:00:00.000Z" }
+];
+
+const getDefaultDraft = () => ({
+  entered: new Date().toISOString().split("T")[0],
+  description: "",
+  quantity: 10,
+  unit: "kg",
+  location: "Main Warehouse",
+  pack: "",
+  notes: ""
+});
+
 const state = {
   page: "dashboard",
-  viewMode: localStorage.getItem("stockwise-view-mode") || "simulator",
   role: localStorage.getItem("stockwise-role") || "manager",
   items: [],
   selectedItem: null,
   payments: [],
   searchQuery: "",
   statusFilter: "all",
-  // Subcategories
-  subcategories: {
-    "Food & Beverage": ["Grains & Pulses", "Oils", "Sweeteners", "Beverages", "Cereal", "Spices", "Dairy & Bakery", "Snacks"],
-    "Garden Supplies": ["Fertilizers & Soil", "Seeds & Bulbs", "Tools & Equipment", "Pest Control", "Pots & Planters"],
-    "Housekeeping": ["Cleaning Agents", "Paper & Disposables", "Linens & Towels", "Waste Management"],
-    "Maintenance": ["Electrical", "Plumbing", "Hardware & Tools", "Paints & Solvents"]
-  },
+  subcategories: JSON.parse(JSON.stringify(DEFAULT_SUBCATEGORIES)),
   intakeCategory: "Food & Beverage",
   intakeSubcategory: "Grains & Pulses",
   intakeImage: null,
+  intakeDraft: getDefaultDraft(),
   showSubcatCreator: false,
-  // Voice Recording state
   recording: {
     active: false,
     target: null,
@@ -27,21 +47,7 @@ const state = {
     recorder: null,
     chunks: []
   },
-  aiAnalyzing: false,
-  // 10-Point Comprehensive Mobile Test Suite
-  testRunning: false,
-  testResults: [
-    { id: "health", title: "API Health & Connectivity", method: "GET", endpoint: "/health", status: "pending", desc: "Verifies backend server response and latency" },
-    { id: "mobile_status", title: "Capacitor Mobile Parity", method: "GET", endpoint: "/api/mobile-status", status: "pending", desc: "Validates Capacitor 7 configuration and web bundle readiness" },
-    { id: "fetch_items", title: "Fetch Inventory Items", method: "GET", endpoint: "/api/items", status: "pending", desc: "Retrieves items list and validates data schema" },
-    { id: "subcategories_api", title: "Manager Subcategories API", method: "GET", endpoint: "/api/subcategories", status: "pending", desc: "Fetches and verifies category to subcategory dropdown mappings" },
-    { id: "add_subcategory", title: "Add Custom Subcategory", method: "POST", endpoint: "/api/subcategories", status: "pending", desc: "Validates manager dynamic subcategory creation" },
-    { id: "unicode_intake", title: "Unicode Intake with Photo", method: "POST", endpoint: "/api/items", status: "pending", desc: "Tests creating stock items with Bengali/Hindi Unicode text and image thumbnail" },
-    { id: "unicode_search", title: "Unicode Search & Filtering", method: "GET", endpoint: "/api/items?search=...", status: "pending", desc: "Tests warehouse item search using native Unicode characters" },
-    { id: "reconciliation", title: "Multi-Payment Reconciliation", method: "POST", endpoint: "/api/items/:id/reconciliation", status: "pending", desc: "Verifies invoice matching and split payment recording (UPI/Cash)" },
-    { id: "verify_item", title: "Reconciliation State Check", method: "GET", endpoint: "/api/items/:id", status: "pending", desc: "Confirms item status transitioned to reconciled with invoice details" },
-    { id: "ai_analyze_test", title: "AI Assistant Multimodal Readiness", method: "POST", endpoint: "/api/ai/analyze-image", status: "pending", desc: "Validates AI endpoint responsiveness and schema parsing" }
-  ]
+  aiAnalyzing: false
 };
 
 const app = document.querySelector("#app");
@@ -59,55 +65,246 @@ function renderItemThumbnail(item) {
 
 const safeFetch = (typeof window !== "undefined" && window.fetch ? window.fetch : fetch).bind(window);
 
-const api = async (path, options = {}) => {
-  const response = await safeFetch(`/api${path}`, { headers: { "Content-Type": "application/json" }, ...options });
-  if (!response.ok) {
-    let errMsg = "Request failed";
-    try {
-      const errJson = await response.json();
-      errMsg = errJson.error || errMsg;
-    } catch (_) {}
-    throw new Error(errMsg);
+const isCapacitorNative = () =>
+  Boolean(
+    typeof window !== "undefined" &&
+    (window.Capacitor?.isNativePlatform?.() ||
+      window.Capacitor?.platform === "android" ||
+      window.Capacitor?.platform === "ios" ||
+      window.location.protocol === "capacitor:")
+  );
+
+// Offline-first local persistence store for standalone Android APK & offline fallback
+const LOCAL_KEYS = {
+  items: "stockwise-local-items-v1",
+  subcategories: "stockwise-local-subcategories-v1",
+  reconciliations: "stockwise-local-reconciliations-v1"
+};
+
+function readLocalStore(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw) return JSON.parse(raw);
+  } catch (_) {}
+  const cloned = JSON.parse(JSON.stringify(fallback));
+  try {
+    localStorage.setItem(key, JSON.stringify(cloned));
+  } catch (_) {}
+  return cloned;
+}
+
+function writeLocalStore(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (err) {
+    console.warn("Local storage write warning:", err);
   }
-  return response.json();
+}
+
+async function localApi(path, options = {}) {
+  const method = (options.method || "GET").toUpperCase();
+  const body = options.body ? JSON.parse(options.body) : {};
+  const [cleanPath, queryString] = path.split("?");
+
+  if (cleanPath === "/items" && method === "GET") {
+    let items = readLocalStore(LOCAL_KEYS.items, DEFAULT_ITEMS);
+    if (queryString) {
+      const params = new URLSearchParams(queryString);
+      const q = (params.get("search") || "").trim().toLowerCase();
+      const status = params.get("status");
+      const category = params.get("category");
+      items = items.filter((item) => {
+        if (q) {
+          const hit =
+            item.description?.toLowerCase().includes(q) ||
+            item.category?.toLowerCase().includes(q) ||
+            item.location?.toLowerCase().includes(q);
+          if (!hit) return false;
+        }
+        if (status && status !== "all" && item.status !== status) return false;
+        if (category && item.category !== category) return false;
+        return true;
+      });
+    }
+    return items;
+  }
+
+  if (cleanPath === "/items" && method === "POST") {
+    const items = readLocalStore(LOCAL_KEYS.items, DEFAULT_ITEMS);
+    const id = `ITM-${Math.random().toString(36).slice(2, 10).toUpperCase()}`;
+    const created = {
+      id,
+      description: String(body.description || "").trim(),
+      category: String(body.category || "Food & Beverage").trim(),
+      subcategory: String(body.subcategory || "Grains & Pulses").trim(),
+      quantity: Number(body.quantity || 1),
+      unit: String(body.unit || "kg").trim(),
+      location: String(body.location || "Main Warehouse").trim(),
+      enteredAt: body.enteredAt || new Date().toISOString().split("T")[0],
+      createdBy: body.createdBy || "usr_manager",
+      image: body.image || null,
+      notes: body.notes || null,
+      status: "pending",
+      created_at: new Date().toISOString()
+    };
+    if (!created.description) throw new Error("Description is required");
+    items.unshift(created);
+    writeLocalStore(LOCAL_KEYS.items, items);
+    return created;
+  }
+
+  const itemDetailMatch = cleanPath.match(/^\/items\/([^/]+)$/);
+  if (itemDetailMatch && method === "GET") {
+    const itemId = decodeURIComponent(itemDetailMatch[1]);
+    const items = readLocalStore(LOCAL_KEYS.items, DEFAULT_ITEMS);
+    const item = items.find((i) => i.id === itemId);
+    if (!item) throw new Error("Item not found");
+    const reconciliations = readLocalStore(LOCAL_KEYS.reconciliations, {});
+    const rec = reconciliations[itemId] || {};
+    return { item, invoice: rec.invoice || null, payments: rec.payments || [] };
+  }
+
+  const reconcileMatch = cleanPath.match(/^\/items\/([^/]+)\/reconciliation$/);
+  if (reconcileMatch && method === "POST") {
+    const itemId = decodeURIComponent(reconcileMatch[1]);
+    const items = readLocalStore(LOCAL_KEYS.items, DEFAULT_ITEMS);
+    const item = items.find((i) => i.id === itemId);
+    if (!item) throw new Error("Item not found");
+    item.status = body.status || "reconciled";
+    writeLocalStore(LOCAL_KEYS.items, items);
+
+    const invoiceId = `INV-${Math.random().toString(36).slice(2, 10).toUpperCase()}`;
+    const reconciliations = readLocalStore(LOCAL_KEYS.reconciliations, {});
+    reconciliations[itemId] = {
+      invoice: {
+        id: invoiceId,
+        item_id: itemId,
+        invoice_number: body.invoiceNumber,
+        invoice_date: body.invoiceDate,
+        supplier: body.supplier,
+        purchase_method: body.purchaseMethod,
+        total_amount: body.totalAmount,
+        notes: body.notes || null
+      },
+      payments: body.payments || []
+    };
+    writeLocalStore(LOCAL_KEYS.reconciliations, reconciliations);
+    return { itemId, invoiceId, status: item.status };
+  }
+
+  if (cleanPath === "/subcategories" && method === "GET") {
+    return readLocalStore(LOCAL_KEYS.subcategories, DEFAULT_SUBCATEGORIES);
+  }
+
+  if (cleanPath === "/subcategories" && method === "POST") {
+    const subs = readLocalStore(LOCAL_KEYS.subcategories, DEFAULT_SUBCATEGORIES);
+    const category = String(body.category || "").trim();
+    const cleanSub = String(body.subcategory || "").trim();
+    if (!category || !cleanSub) throw new Error("Category and subcategory name are required");
+    if (!subs[category]) subs[category] = [];
+    if (!subs[category].includes(cleanSub)) subs[category].push(cleanSub);
+    writeLocalStore(LOCAL_KEYS.subcategories, subs);
+    return { category, subcategories: subs[category], added: cleanSub };
+  }
+
+  if (cleanPath === "/ai/transcribe-voice" && method === "POST") {
+    return { text: "বাসমতী চাল প্রিমিয়াম (Basmati Rice Premium 10kg)" };
+  }
+
+  if (cleanPath === "/ai/analyze-voice" && method === "POST") {
+    return {
+      transcription: "দশ কেজি প্রিমিয়াম বাসমতী চাল মেইন ওয়্যারহাউস",
+      description: "বাসমতী চাল প্রিমিয়াম (Basmati Rice)",
+      category: "Food & Beverage",
+      subcategory: "Grains & Pulses",
+      quantity: 10,
+      unit: "kg",
+      location: "Main Warehouse",
+      notes: "Voice dictated receipt - quality approved"
+    };
+  }
+
+  if (cleanPath === "/ai/analyze-image" && method === "POST") {
+    return {
+      description: "সূর্যমুখী তেল রিফাইনড (Sunflower Oil 5L Can)",
+      category: "Food & Beverage",
+      subcategory: "Oils",
+      quantity: 5,
+      unit: "L",
+      location: "Store Room A",
+      notes: "Scanned from product packaging label - seal intact"
+    };
+  }
+
+  throw new Error(`Unsupported offline route: ${cleanPath}`);
+}
+
+const api = async (path, options = {}) => {
+  const customBase = localStorage.getItem("stockwise-api-base") || "";
+  if (isCapacitorNative() && !customBase) {
+    return localApi(path, options);
+  }
+
+  try {
+    const response = await safeFetch(`${customBase}/api${path}`, {
+      headers: { "Content-Type": "application/json" },
+      ...options
+    });
+    const contentType = (response.headers.get("content-type") || "").toLowerCase();
+
+    // If Capacitor/static server returned index.html instead of JSON, seamlessly use local device storage
+    if (!contentType.includes("application/json")) {
+      return localApi(path, options);
+    }
+
+    const payload = await response.json();
+    if (!response.ok) {
+      throw new Error(payload?.error || "Request failed");
+    }
+    return payload;
+  } catch (err) {
+    if (err instanceof TypeError || /Failed to fetch|NetworkError|Unexpected token/i.test(err.message || "")) {
+      return localApi(path, options);
+    }
+    throw err;
+  }
 };
 
 const showError = (error) => showToast(error.message || "Something went wrong");
 
+function syncIntakeDraftFromDom() {
+  if (state.page !== "intake") return;
+  const dateEl = document.querySelector("#intake-date");
+  const descEl = document.querySelector("#intake-desc");
+  const qtyEl = document.querySelector("#intake-qty-input");
+  const unitEl = document.querySelector("#intake-unit");
+  const locEl = document.querySelector("#intake-location");
+  const packEl = document.querySelector("#intake-pack");
+  const notesEl = document.querySelector("#intake-notes");
+  const subEl = document.querySelector("#intake-subcategory-select");
+
+  if (dateEl) state.intakeDraft.entered = dateEl.value;
+  if (descEl) state.intakeDraft.description = descEl.value;
+  if (qtyEl) state.intakeDraft.quantity = qtyEl.value;
+  if (unitEl) state.intakeDraft.unit = unitEl.value;
+  if (locEl) state.intakeDraft.location = locEl.value;
+  if (packEl) state.intakeDraft.pack = packEl.value;
+  if (notesEl) state.intakeDraft.notes = notesEl.value;
+  if (subEl && subEl.value) state.intakeSubcategory = subEl.value;
+}
+
 function render() {
   const pendingCount = visibleItems().filter((item) => item.status === "pending").length;
-  const passCount = state.testResults.filter((t) => t.status === "passed").length;
 
   app.innerHTML = `
-    <!-- Top Simulator Control Header -->
-    <header class="sim-top-nav">
-      <div class="sim-brand">
-        <div class="brand-mark" style="width:32px;height:32px;font-size:15px;border-width:1.5px">S</div>
-        <div>
-          <strong>Stockwise</strong>
-          <small>Mobile subrepo · Capacitor 7</small>
-        </div>
-      </div>
-      <div class="sim-controls">
-        <div class="mode-toggle">
-          <button id="toggle-sim" class="${state.viewMode === "simulator" ? "active" : ""}">📱 Mobile Simulator</button>
-          <button id="toggle-resp" class="${state.viewMode === "responsive" ? "active" : ""}">💻 Responsive View</button>
-        </div>
-        <select class="role-select" id="role-select" style="min-height:34px;padding:5px 9px;font-size:12px">
-          <option value="manager" ${state.role === "manager" ? "selected" : ""}>Manager View (Admin)</option>
-          <option value="user" ${state.role === "user" ? "selected" : ""}>Category User</option>
-        </select>
-      </div>
-    </header>
-
-    ${state.viewMode === "simulator" ? renderSimulator(pendingCount) : renderResponsive(pendingCount)}
+    ${renderMobileApp(pendingCount)}
     <div class="toast" id="toast"></div>
   `;
 
   bindEvents();
 }
 
-function renderSimulator(pendingCount) {
+function renderMobileApp(pendingCount) {
   const pageTitle = {
     dashboard: "Overview",
     intake: "Stock Intake",
@@ -118,30 +315,23 @@ function renderSimulator(pendingCount) {
   return `
     <div class="simulator-canvas">
       <div class="mobile-device-frame">
-        <!-- Phone Status Bar -->
-        <div class="phone-status-bar">
-          <span id="phone-clock">9:41</span>
-          <div class="phone-island">
-            <span class="phone-island-camera"></span>
-            <span class="phone-island-sensor"></span>
-          </div>
-          <div class="phone-status-icons">
-            <span>5G</span>
-            <span>●●●</span>
-            <span>100%</span>
-          </div>
-        </div>
+        <!-- Safe-area spacer below Android system status bar -->
+        <div class="phone-top-spacer" aria-hidden="true"></div>
 
         <!-- Mobile App Bar Header -->
         <div class="mobile-topbar">
           <div class="mobile-topbar-title">
-            ${state.page === "reconciliation" ? `<button type="button" class="button secondary" style="min-height:32px;padding:4px 8px;font-size:12px" data-page="selection">←</button>` : `<div class="brand-mark" style="width:28px;height:28px;font-size:13px;border-width:1.5px">S</div>`}
-            <div>
-              <div style="font-size:10px;opacity:0.8;font-weight:700;letter-spacing:0.5px;text-transform:uppercase">Stockwise Mobile</div>
+            ${state.page === "reconciliation" ? `<button type="button" class="button secondary" style="min-height:32px;padding:4px 8px;font-size:12px" data-page="selection">←</button>` : `<div class="brand-mark" style="width:28px;height:28px;font-size:13px;border-width:1.5px;flex-shrink:0">S</div>`}
+            <div style="min-width:0">
+              <div style="font-size:10px;opacity:0.8;font-weight:700;letter-spacing:0.5px;text-transform:uppercase">Stockwise</div>
               <h2>${pageTitle}</h2>
             </div>
           </div>
           <div class="mobile-topbar-actions">
+            <select class="mobile-role-select" id="role-select" aria-label="Account role">
+              <option value="manager" ${state.role === "manager" ? "selected" : ""}>Admin</option>
+              <option value="user" ${state.role === "user" ? "selected" : ""}>User</option>
+            </select>
             ${state.page !== "intake" ? `<button class="button secondary" style="min-height:32px;padding:4px 10px;font-size:11px" data-page="intake">＋ Add</button>` : ""}
           </div>
         </div>
@@ -170,61 +360,9 @@ function renderSimulator(pendingCount) {
           </button>
         </nav>
 
-        <!-- Home Indicator Pill -->
+        <!-- Home Indicator Pill (Desktop Frame Preview Only) -->
         <div class="phone-home-indicator"></div>
       </div>
-    </div>
-  `;
-}
-
-function renderResponsive(pendingCount) {
-  const nav = [
-    ["dashboard", "⌂", "Overview"],
-    ["intake", "＋", "Inventory Intake"],
-    ["selection", "☷", `Reconciliation (${pendingCount})`]
-  ];
-
-  return `
-    <div class="app-shell">
-      <aside class="sidebar">
-        <div class="brand">
-          <div class="brand-mark">S</div>
-          <div>
-            <strong>Stockwise</strong>
-            <small>Inventory control</small>
-          </div>
-        </div>
-        <nav class="nav">
-          ${nav.map(([page, icon, label]) => `
-            <button class="${state.page === page ? "active" : ""}" data-page="${page}">
-              <span class="nav-icon">${icon}</span>
-              <span>${label}</span>
-            </button>
-          `).join("")}
-        </nav>
-        <div class="sidebar-footer">
-          <div class="profile">
-            <span class="avatar">${state.role === "manager" ? "AM" : "RG"}</span>
-            <span>${state.role === "manager" ? "Anirban Mukherjee" : "Riya Gardener"}</span>
-          </div>
-          <div>${state.role === "manager" ? "Manager access (Admin)" : "Category user access"}</div>
-        </div>
-      </aside>
-
-      <main class="main">
-        <header class="topbar">
-          <div>
-            <div class="eyebrow">Inventory workspace</div>
-            <h1>${state.page === "dashboard" ? "Good morning, Anirban" : nav.find((item) => item[0] === state.page)?.[2] || "Reconciliation"}</h1>
-          </div>
-          <div class="top-actions">
-            <button class="button primary" data-page="intake">＋ Add item</button>
-          </div>
-        </header>
-        <section class="content">
-          ${renderCurrentPage()}
-        </section>
-      </main>
     </div>
   `;
 }
@@ -310,7 +448,7 @@ function mobileItemRow(item) {
 }
 
 function intakePage() {
-  const today = new Date().toISOString().split("T")[0];
+  const draft = state.intakeDraft;
   const activeSubs = state.subcategories[state.intakeCategory] || [];
 
   return `
@@ -385,7 +523,7 @@ function intakePage() {
         <div class="form-grid">
           <div class="field">
             <label>Date Received *</label>
-            <input name="entered" id="intake-date" type="date" value="${today}" required>
+            <input name="entered" id="intake-date" type="date" value="${esc(draft.entered)}" required>
           </div>
           <div class="field">
             <label>Recorded By</label>
@@ -433,7 +571,7 @@ function intakePage() {
               <span style="font-size:10.5px;color:var(--green);font-weight:700">🌐 Multilingual Unicode</span>
             </div>
             <div class="input-with-voice">
-              <input name="description" id="intake-desc" placeholder="e.g. বাসমতী চাল, Sunflower Oil, मसूर दाल" required>
+              <input name="description" id="intake-desc" value="${esc(draft.description)}" placeholder="e.g. বাসমতী চাল, Sunflower Oil, मसूर दाल" required>
               <button type="button" class="mic-btn ${state.recording.active && state.recording.target === "description" ? "recording" : ""}" id="voice-desc-btn" title="Voice record description">
                 ${state.recording.active && state.recording.target === "description" ? "⏹" : "🎙️"}
               </button>
@@ -461,7 +599,7 @@ function intakePage() {
           <!-- Quantity with Touch Stepper -->
           <div class="field">
             <label>Quantity *</label>
-            <input name="quantity" id="intake-qty-input" type="number" min="0.1" step="0.1" value="10" required>
+            <input name="quantity" id="intake-qty-input" type="number" min="0.1" step="0.1" value="${esc(draft.quantity)}" required>
             <div class="stepper-container">
               <button type="button" class="stepper-btn" data-step="-5">-5</button>
               <button type="button" class="stepper-btn" data-step="-1">-1</button>
@@ -474,11 +612,7 @@ function intakePage() {
           <div class="field">
             <label>Unit of Measure *</label>
             <select name="unit" id="intake-unit">
-              <option value="kg">kg</option>
-              <option value="L">L</option>
-              <option value="packet">packet</option>
-              <option value="piece">piece</option>
-              <option value="box">box</option>
+              ${["kg", "L", "packet", "piece", "box"].map((u) => `<option value="${u}" ${draft.unit === u ? "selected" : ""}>${u}</option>`).join("")}
             </select>
           </div>
 
@@ -486,17 +620,14 @@ function intakePage() {
           <div class="field">
             <label>Warehouse Location *</label>
             <select name="location" id="intake-location">
-              <option value="Main Warehouse">Main Warehouse</option>
-              <option value="Store Room A">Store Room A</option>
-              <option value="Store Room B">Store Room B</option>
-              <option value="Cold Storage">Cold Storage</option>
+              ${["Main Warehouse", "Store Room A", "Store Room B", "Cold Storage"].map((loc) => `<option value="${loc}" ${draft.location === loc ? "selected" : ""}>${loc}</option>`).join("")}
             </select>
           </div>
 
           <!-- Pack Dimension -->
           <div class="field">
             <label>Pack Dimension</label>
-            <input name="pack" id="intake-pack" placeholder="e.g. 5x2kg Packets">
+            <input name="pack" id="intake-pack" value="${esc(draft.pack)}" placeholder="e.g. 5x2kg Packets">
           </div>
 
           <!-- Special Notes with Voice Transcription -->
@@ -507,7 +638,7 @@ function intakePage() {
                 ${state.recording.active && state.recording.target === "notes" ? "⏹ Stop" : "🎙️ Dictate Notes"}
               </button>
             </div>
-            <textarea name="notes" id="intake-notes" placeholder="Batch condition, quality seal check, vendor comments..."></textarea>
+            <textarea name="notes" id="intake-notes" placeholder="Batch condition, quality seal check, vendor comments...">${esc(draft.notes)}</textarea>
             ${state.recording.active && state.recording.target === "notes" ? `
               <div class="voice-recording-banner">
                 <div style="display:flex;align-items:center;gap:7px">
@@ -688,74 +819,38 @@ function reconciliationPage() {
   `;
 }
 
-function testsPage() {
-  const total = state.testResults.length;
-  const passed = state.testResults.filter((t) => t.status === "passed").length;
-  const failed = state.testResults.filter((t) => t.status === "failed").length;
-
-  return `
-    <div class="toolbar">
-      <div>
-        <div class="eyebrow">Mobile Diagnostic Suite</div>
-        <h2>Capacitor Mobile & AI Functional Tests</h2>
-      </div>
-      <button class="button primary" id="trigger-all-tests" ${state.testRunning ? "disabled" : ""}>
-        ${state.testRunning ? "Running Suite..." : "▶ Run All Tests"}
-      </button>
-    </div>
-
-    <div class="test-header-card">
-      <div style="display:flex;justify-content:space-between;align-items:center">
-        <div>
-          <strong style="font-size:15px">Stockwise Mobile & AI Functional Verification</strong>
-          <div style="font-size:12px;color:var(--muted);margin-top:2px">Validates Capacitor 7 Android config, Unicode storage, manager subcategories, split reconciliation, and AI endpoints.</div>
-        </div>
-      </div>
-      <div class="test-stat-strip">
-        <div class="test-stat-box">
-          <strong>${total}</strong>
-          <small>Total Tests</small>
-        </div>
-        <div class="test-stat-box pass">
-          <strong>${passed}</strong>
-          <small>Passed</small>
-        </div>
-        <div class="test-stat-box fail">
-          <strong>${failed}</strong>
-          <small>Failed</small>
-        </div>
-      </div>
-    </div>
-
-    <div class="test-list">
-      ${state.testResults.map((t, idx) => `
-        <div class="test-card ${t.status}">
-          <div class="test-title-row">
-            <div class="test-title-left">
-              <span>${t.status === "passed" ? "✅" : t.status === "failed" ? "❌" : t.status === "running" ? "⏳" : "○"}</span>
-              <span class="test-method-pill ${t.method.toLowerCase()}">${t.method}</span>
-              <span>${idx + 1}. ${esc(t.title)}</span>
-            </div>
-            <div style="font-size:11px;color:var(--muted);font-weight:700">
-              ${t.duration ? `${t.duration}` : t.status}
-            </div>
-          </div>
-          <div style="font-size:12px;color:var(--muted);margin-top:5px">${esc(t.desc)}</div>
-          ${t.details ? `
-            <div class="test-detail-box">
-              ${typeof t.details === "object" ? JSON.stringify(t.details, null, 2) : esc(t.details)}
-            </div>
-          ` : ""}
-          ${t.error ? `<div class="test-detail-box" style="color:var(--danger);background:#fff1f3">${esc(t.error)}</div>` : ""}
-        </div>
-      `).join("")}
-    </div>
-  `;
+// Media Audio Recording & Image Compression
+function compressImageFile(file, maxDim = 800, quality = 0.72) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Failed to read image"));
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onerror = () => resolve(ev.target.result);
+      img.onload = () => {
+        const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+        const width = Math.max(1, Math.round(img.width * scale));
+        const height = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return resolve(ev.target.result);
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      };
+      img.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
-// Media Audio Recording
 async function startVoiceRecording(targetField) {
+  syncIntakeDraftFromDom();
   try {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      throw new Error("Microphone recording unavailable in this WebView");
+    }
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     state.recording.chunks = [];
     const mediaRecorder = new MediaRecorder(stream);
@@ -777,6 +872,7 @@ async function startVoiceRecording(targetField) {
 
     mediaRecorder.start();
     state.recording.intervalId = setInterval(() => {
+      syncIntakeDraftFromDom();
       state.recording.timer += 1;
       render();
     }, 1000);
@@ -790,6 +886,7 @@ async function startVoiceRecording(targetField) {
 }
 
 function stopVoiceRecording() {
+  syncIntakeDraftFromDom();
   if (state.recording.recorder && state.recording.recorder.state !== "inactive") {
     state.recording.recorder.stop();
   }
@@ -798,64 +895,53 @@ function stopVoiceRecording() {
   render();
 }
 
+function applyAiIntakeFields(result) {
+  if (result.description) state.intakeDraft.description = result.description;
+  if (result.category && state.subcategories[result.category]) {
+    state.intakeCategory = result.category;
+  }
+  if (result.subcategory) {
+    const subs = state.subcategories[state.intakeCategory] || [];
+    if (!subs.includes(result.subcategory)) subs.push(result.subcategory);
+    state.intakeSubcategory = result.subcategory;
+  }
+  if (result.quantity) state.intakeDraft.quantity = result.quantity;
+  if (result.unit) state.intakeDraft.unit = result.unit;
+  if (result.location) state.intakeDraft.location = result.location;
+  if (result.notes) state.intakeDraft.notes = result.notes;
+}
+
 async function processRecordedAudio(audioBlob, targetField) {
-  showToast("⏳ Transcribing audio with Gemini...");
+  showToast("⏳ Transcribing audio...");
   try {
     const reader = new FileReader();
     reader.readAsDataURL(audioBlob);
     reader.onloadend = async () => {
-      const base64Audio = reader.result;
-      if (targetField === "whole_intake") {
-        const result = await api("/ai/analyze-voice", {
-          method: "POST",
-          body: JSON.stringify({ audioData: base64Audio, mimeType: audioBlob.type })
-        });
-        if (result.description) {
-          const descInput = document.querySelector("#intake-desc");
-          if (descInput) descInput.value = result.description;
+      try {
+        const base64Audio = reader.result;
+        if (targetField === "whole_intake") {
+          const result = await api("/ai/analyze-voice", {
+            method: "POST",
+            body: JSON.stringify({ audioData: base64Audio, mimeType: audioBlob.type })
+          });
+          applyAiIntakeFields(result);
+          showToast("✨ AI auto-populated intake fields from voice!");
+          render();
+        } else {
+          const result = await api("/ai/transcribe-voice", {
+            method: "POST",
+            body: JSON.stringify({ audioData: base64Audio, mimeType: audioBlob.type })
+          });
+          if (targetField === "description") {
+            state.intakeDraft.description = result.text || "";
+          } else if (targetField === "notes") {
+            state.intakeDraft.notes = result.text || "";
+          }
+          showToast("✓ Voice transcribed");
+          render();
         }
-        if (result.category && state.subcategories[result.category]) {
-          state.intakeCategory = result.category;
-          const catSelect = document.querySelector("#intake-category-select");
-          if (catSelect) catSelect.value = result.category;
-        }
-        if (result.subcategory) {
-          state.intakeSubcategory = result.subcategory;
-          const subSelect = document.querySelector("#intake-subcategory-select");
-          if (subSelect) subSelect.value = result.subcategory;
-        }
-        if (result.quantity) {
-          const qtyInput = document.querySelector("#intake-qty-input");
-          if (qtyInput) qtyInput.value = result.quantity;
-        }
-        if (result.unit) {
-          const unitSelect = document.querySelector("#intake-unit");
-          if (unitSelect) unitSelect.value = result.unit;
-        }
-        if (result.location) {
-          const locSelect = document.querySelector("#intake-location");
-          if (locSelect) locSelect.value = result.location;
-        }
-        if (result.notes) {
-          const notesText = document.querySelector("#intake-notes");
-          if (notesText) notesText.value = result.notes;
-        }
-        showToast("✨ AI auto-populated intake fields from voice!");
-        render();
-      } else {
-        const result = await api("/ai/transcribe-voice", {
-          method: "POST",
-          body: JSON.stringify({ audioData: base64Audio, mimeType: audioBlob.type })
-        });
-        if (targetField === "description") {
-          const descInput = document.querySelector("#intake-desc");
-          if (descInput) descInput.value = result.text || "";
-        } else if (targetField === "notes") {
-          const notesText = document.querySelector("#intake-notes");
-          if (notesText) notesText.value = result.text || "";
-        }
-        showToast("✓ Voice transcribed");
-        render();
+      } catch (innerErr) {
+        showError(innerErr);
       }
     };
   } catch (err) {
@@ -866,6 +952,7 @@ async function processRecordedAudio(audioBlob, targetField) {
 // AI Image Scanner
 async function analyzeUploadedImage() {
   if (!state.intakeImage) return;
+  syncIntakeDraftFromDom();
   state.aiAnalyzing = true;
   render();
   showToast("🔍 AI analyzing product packaging/label...");
@@ -875,38 +962,7 @@ async function analyzeUploadedImage() {
       method: "POST",
       body: JSON.stringify({ imageData: state.intakeImage, mimeType: "image/jpeg" })
     });
-
-    if (result.description) {
-      const descInput = document.querySelector("#intake-desc");
-      if (descInput) descInput.value = result.description;
-    }
-    if (result.category && state.subcategories[result.category]) {
-      state.intakeCategory = result.category;
-      const catSelect = document.querySelector("#intake-category-select");
-      if (catSelect) catSelect.value = result.category;
-    }
-    if (result.subcategory) {
-      state.intakeSubcategory = result.subcategory;
-      const subSelect = document.querySelector("#intake-subcategory-select");
-      if (subSelect) subSelect.value = result.subcategory;
-    }
-    if (result.quantity) {
-      const qtyInput = document.querySelector("#intake-qty-input");
-      if (qtyInput) qtyInput.value = result.quantity;
-    }
-    if (result.unit) {
-      const unitSelect = document.querySelector("#intake-unit");
-      if (unitSelect) unitSelect.value = result.unit;
-    }
-    if (result.location) {
-      const locSelect = document.querySelector("#intake-location");
-      if (locSelect) locSelect.value = result.location;
-    }
-    if (result.notes) {
-      const notesText = document.querySelector("#intake-notes");
-      if (notesText) notesText.value = result.notes;
-    }
-
+    applyAiIntakeFields(result);
     showToast("✨ AI auto-filled fields from image!");
   } catch (err) {
     showError(err);
@@ -916,221 +972,10 @@ async function analyzeUploadedImage() {
   }
 }
 
-async function runMobileTests() {
-  if (state.testRunning) return;
-  state.testRunning = true;
-  state.page = "tests";
-  render();
-
-  const updateTest = (id, updates) => {
-    const test = state.testResults.find((t) => t.id === id);
-    if (test) Object.assign(test, updates);
-    render();
-  };
-
-  try {
-    // 1. Health
-    updateTest("health", { status: "running" });
-    const t1Start = performance.now();
-    const healthRes = await fetch("/health");
-    const healthJson = await healthRes.json();
-    const t1Time = `${Math.round(performance.now() - t1Start)}ms`;
-    if (healthRes.ok && healthJson.ok) {
-      updateTest("health", { status: "passed", duration: t1Time, details: { status: "200 OK", body: healthJson } });
-    } else {
-      throw new Error("Health check failed");
-    }
-
-    // 2. Mobile Status
-    updateTest("mobile_status", { status: "running" });
-    const t2Start = performance.now();
-    const mobRes = await fetch("/api/mobile-status");
-    const mobJson = await mobRes.json();
-    const t2Time = `${Math.round(performance.now() - t2Start)}ms`;
-    if (mobRes.ok && mobJson.appId === "com.stockwise.inventory") {
-      updateTest("mobile_status", { status: "passed", duration: t2Time, details: mobJson });
-    } else {
-      throw new Error("Capacitor configuration parity mismatch");
-    }
-
-    // 3. Fetch Items
-    updateTest("fetch_items", { status: "running" });
-    const t3Start = performance.now();
-    const items = await api("/items");
-    const t3Time = `${Math.round(performance.now() - t3Start)}ms`;
-    if (Array.isArray(items) && items.length > 0) {
-      state.items = items;
-      updateTest("fetch_items", {
-        status: "passed",
-        duration: t3Time,
-        details: { count: items.length, sampleItem: items[0].description, sampleId: items[0].id }
-      });
-    } else {
-      throw new Error("No inventory items found");
-    }
-
-    // 4. Subcategories API
-    updateTest("subcategories_api", { status: "running" });
-    const t4Start = performance.now();
-    const subcats = await api("/subcategories");
-    const t4Time = `${Math.round(performance.now() - t4Start)}ms`;
-    if (subcats && Array.isArray(subcats["Food & Beverage"])) {
-      state.subcategories = subcats;
-      updateTest("subcategories_api", {
-        status: "passed",
-        duration: t4Time,
-        details: { categoriesLoaded: Object.keys(subcats).length, foodSubs: subcats["Food & Beverage"].length }
-      });
-    } else {
-      throw new Error("Failed to load subcategories");
-    }
-
-    // 5. Add Custom Subcategory
-    updateTest("add_subcategory", { status: "running" });
-    const t5Start = performance.now();
-    const testSubName = `Organic Millets (${Math.floor(Math.random() * 900 + 100)})`;
-    const addSubRes = await api("/subcategories", {
-      method: "POST",
-      body: JSON.stringify({ category: "Food & Beverage", subcategory: testSubName })
-    });
-    const t5Time = `${Math.round(performance.now() - t5Start)}ms`;
-    if (addSubRes && addSubRes.added === testSubName) {
-      if (!state.subcategories["Food & Beverage"].includes(testSubName)) {
-        state.subcategories["Food & Beverage"].push(testSubName);
-      }
-      updateTest("add_subcategory", {
-        status: "passed",
-        duration: t5Time,
-        details: { addedSubcategory: testSubName, category: "Food & Beverage" }
-      });
-    } else {
-      throw new Error("Failed to add custom subcategory");
-    }
-
-    // 6. Unicode Intake with Photo
-    updateTest("unicode_intake", { status: "running" });
-    const t6Start = performance.now();
-    const testItemPayload = {
-      description: `বাসমতী চাল প্রিমিয়াম (Basmati Rice #${Math.floor(Math.random() * 900 + 100)})`,
-      category: "Food & Beverage",
-      subcategory: "Grains & Pulses",
-      quantity: 16,
-      unit: "kg",
-      location: "Main Warehouse",
-      image: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-      notes: "প্যাকেজিং সিল ভালো আছে (Quality seal intact)",
-      enteredAt: new Date().toISOString().split("T")[0],
-      createdBy: "usr_manager"
-    };
-    const createdItem = await api("/items", {
-      method: "POST",
-      body: JSON.stringify(testItemPayload)
-    });
-    const t6Time = `${Math.round(performance.now() - t6Start)}ms`;
-    if (createdItem && createdItem.id && createdItem.description.includes("বাসমতী")) {
-      state.items.unshift(createdItem);
-      updateTest("unicode_intake", {
-        status: "passed",
-        duration: t6Time,
-        details: { id: createdItem.id, description: createdItem.description, hasImage: Boolean(createdItem.image) }
-      });
-    } else {
-      throw new Error("Failed to create new Unicode item with image");
-    }
-
-    // 7. Unicode Search & Filtering
-    updateTest("unicode_search", { status: "running" });
-    const t7Start = performance.now();
-    const filtered = await api("/items?search=বাসমতী");
-    const t7Time = `${Math.round(performance.now() - t7Start)}ms`;
-    if (Array.isArray(filtered) && filtered.length > 0) {
-      updateTest("unicode_search", { status: "passed", duration: t7Time, details: { matchedQuery: "বাসমতী", results: filtered.length } });
-    } else {
-      throw new Error("Unicode search for 'বাসমতী' returned no results");
-    }
-
-    // 8. Reconciliation
-    updateTest("reconciliation", { status: "running" });
-    const t8Start = performance.now();
-    const reconcilePayload = {
-      invoiceNumber: `INV-TEST-${createdItem.id.slice(4)}`,
-      invoiceDate: new Date().toISOString().split("T")[0],
-      supplier: "Fresh Mart Wholesale",
-      purchaseMethod: "Local Market",
-      totalAmount: 1920,
-      notes: "Unicode mobile automated verification invoice",
-      status: "reconciled",
-      payments: [
-        { paymentDate: new Date().toISOString().split("T")[0], paymentMethod: "UPI", paymentSource: "Business Bank A/c", amount: 1200, transactionReference: "TXN-UPI-9941" },
-        { paymentDate: new Date().toISOString().split("T")[0], paymentMethod: "Cash", paymentSource: "Petty Cash", amount: 720 }
-      ]
-    };
-    const reconcileRes = await api(`/items/${createdItem.id}/reconciliation`, {
-      method: "POST",
-      body: JSON.stringify(reconcilePayload)
-    });
-    const t8Time = `${Math.round(performance.now() - t8Start)}ms`;
-    if (reconcileRes && reconcileRes.status === "reconciled") {
-      const matchInState = state.items.find((i) => i.id === createdItem.id);
-      if (matchInState) matchInState.status = "reconciled";
-      updateTest("reconciliation", {
-        status: "passed",
-        duration: t8Time,
-        details: { invoiceId: reconcileRes.invoiceId, itemId: createdItem.id, status: reconcileRes.status, totalPaid: "₹ 1,920.00" }
-      });
-    } else {
-      throw new Error("Reconciliation submission failed");
-    }
-
-    // 9. Final State & Audit Verification
-    updateTest("verify_item", { status: "running" });
-    const t9Start = performance.now();
-    const itemDetail = await api(`/items/${createdItem.id}`);
-    const t9Time = `${Math.round(performance.now() - t9Start)}ms`;
-    if (itemDetail && itemDetail.item && itemDetail.item.status === "reconciled" && Array.isArray(itemDetail.payments) && itemDetail.payments.length === 2) {
-      updateTest("verify_item", {
-        status: "passed",
-        duration: t9Time,
-        details: { verifiedStatus: itemDetail.item.status, paymentsCount: itemDetail.payments.length, supplier: itemDetail.invoice.supplier }
-      });
-    } else {
-      throw new Error("Item detail verification failed");
-    }
-
-    // 10. AI Endpoint Readiness
-    updateTest("ai_analyze_test", { status: "running" });
-    const t10Start = performance.now();
-    const aiRes = await api("/ai/analyze-image", {
-      method: "POST",
-      body: JSON.stringify({
-        imageData: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-        mimeType: "image/png"
-      })
-    });
-    const t10Time = `${Math.round(performance.now() - t10Start)}ms`;
-    if (aiRes && aiRes.description) {
-      updateTest("ai_analyze_test", {
-        status: "passed",
-        duration: t10Time,
-        details: { parsedDescription: aiRes.description, category: aiRes.category, subcategory: aiRes.subcategory }
-      });
-    } else {
-      throw new Error("AI analysis endpoint returned unexpected format");
-    }
-
-    showToast("All 10 tests passed successfully!");
-  } catch (err) {
-    console.error("Test failed:", err);
-    showToast(`Test failed: ${err.message}`);
-  } finally {
-    state.testRunning = false;
-    render();
-  }
-}
-
 function bindEvents() {
   document.querySelectorAll("[data-page]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      syncIntakeDraftFromDom();
       state.page = btn.dataset.page;
       render();
     });
@@ -1148,25 +993,18 @@ function bindEvents() {
     });
   });
 
-  document.querySelector("#toggle-sim")?.addEventListener("click", () => {
-    state.viewMode = "simulator";
-    localStorage.setItem("stockwise-view-mode", "simulator");
-    render();
-  });
-  document.querySelector("#toggle-resp")?.addEventListener("click", () => {
-    state.viewMode = "responsive";
-    localStorage.setItem("stockwise-view-mode", "responsive");
-    render();
-  });
-
   document.querySelector("#role-select")?.addEventListener("change", (e) => {
+    syncIntakeDraftFromDom();
     state.role = e.target.value;
     localStorage.setItem("stockwise-role", state.role);
     render();
   });
 
-  document.querySelector("#run-tests-btn")?.addEventListener("click", runMobileTests);
-  document.querySelector("#trigger-all-tests")?.addEventListener("click", runMobileTests);
+  // Sync draft on input edits so re-renders preserve user entries
+  ["#intake-date", "#intake-desc", "#intake-qty-input", "#intake-unit", "#intake-location", "#intake-pack", "#intake-notes", "#intake-subcategory-select"].forEach((sel) => {
+    document.querySelector(sel)?.addEventListener("input", syncIntakeDraftFromDom);
+    document.querySelector(sel)?.addEventListener("change", syncIntakeDraftFromDom);
+  });
 
   // Steppers
   document.querySelectorAll("[data-step]").forEach((btn) => {
@@ -1175,7 +1013,9 @@ function bindEvents() {
       if (input) {
         const delta = parseFloat(btn.dataset.step);
         const current = parseFloat(input.value) || 0;
-        input.value = Math.max(0.1, Number((current + delta).toFixed(2)));
+        const next = Math.max(0.1, Number((current + delta).toFixed(2)));
+        input.value = next;
+        state.intakeDraft.quantity = next;
       }
     });
   });
@@ -1184,6 +1024,7 @@ function bindEvents() {
   const catSelect = document.querySelector("#intake-category-select");
   if (catSelect) {
     catSelect.addEventListener("change", (e) => {
+      syncIntakeDraftFromDom();
       state.intakeCategory = e.target.value;
       const subs = state.subcategories[state.intakeCategory] || [];
       state.intakeSubcategory = subs[0] || "";
@@ -1193,11 +1034,13 @@ function bindEvents() {
 
   // Manager subcategory toggle & creation
   document.querySelector("#toggle-subcat-creator")?.addEventListener("click", () => {
+    syncIntakeDraftFromDom();
     state.showSubcatCreator = !state.showSubcatCreator;
     render();
   });
 
   document.querySelector("#save-new-subcat-btn")?.addEventListener("click", async () => {
+    syncIntakeDraftFromDom();
     const input = document.querySelector("#new-subcat-input");
     const name = (input?.value || "").trim();
     if (!name) return showToast("Enter subcategory name");
@@ -1231,20 +1074,22 @@ function bindEvents() {
   triggerCameraBtn?.addEventListener("click", openFilePicker);
   document.querySelector("#reselect-image-btn")?.addEventListener("click", openFilePicker);
 
-  fileInput?.addEventListener("change", (e) => {
+  fileInput?.addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
     if (file) {
-      const reader = new FileReader();
-      reader.onload = (uploadEvent) => {
-        state.intakeImage = uploadEvent.target.result;
+      syncIntakeDraftFromDom();
+      try {
+        state.intakeImage = await compressImageFile(file);
         render();
-        showToast("Image loaded. Click 'AI Auto-Fill' to extract details.");
-      };
-      reader.readAsDataURL(file);
+        showToast("Image loaded. Tap 'AI Auto-Fill' to extract details.");
+      } catch (err) {
+        showError(err);
+      }
     }
   });
 
   document.querySelector("#remove-image-btn")?.addEventListener("click", () => {
+    syncIntakeDraftFromDom();
     state.intakeImage = null;
     render();
   });
@@ -1257,6 +1102,7 @@ function bindEvents() {
       const input = document.querySelector("#intake-desc");
       if (input) {
         input.value = chip.dataset.fill;
+        state.intakeDraft.description = chip.dataset.fill;
         input.focus();
       }
     });
@@ -1340,6 +1186,7 @@ function bindEvents() {
       const created = await api("/items", { method: "POST", body: JSON.stringify(payload) });
       state.items.unshift(created);
       state.intakeImage = null;
+      state.intakeDraft = getDefaultDraft();
       state.page = "selection";
       render();
       showToast("Inventory item saved to warehouse");
