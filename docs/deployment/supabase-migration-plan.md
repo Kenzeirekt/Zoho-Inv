@@ -27,12 +27,12 @@ Status: Supabase project created and initial schema applied; application adapter
 - The SQLite repository implementation relies on SQLite-specific SQL, `BEGIN IMMEDIATE`, SQLite conflict handling, `rowid`, `datetime('now')`, and SQLite triggers/migrations.
 - The repository contract is already separated in `apps/api/src/repositories/contract.js`, which is a useful seam for a PostgreSQL implementation.
 - The existing Catalyst adapter is not a safe substitute for PostgreSQL transactions: it explicitly uses compensating operations because the Data Store API does not provide multi-table ACID transactions and has concurrency race windows.
-- Media storage currently supports local data URLs and a Catalyst Stratus option. It does not yet implement Supabase Storage.
+- Media storage now has a Supabase private-bucket upload and signed-URL resolution path in `apps/api/src/storage/mediaStorage.js`; it is not active until `MEDIA_STORAGE_ADAPTER=supabase` and server-only `SUPABASE_URL`/`SUPABASE_SERVICE_ROLE_KEY` are configured. Replacement/deletion lifecycle and integration tests remain.
 - Rate limiting currently uses an in-memory store, so limits reset on restart and are not shared between instances. This is acceptable only for an initial single-instance test deployment, not a scalable production control.
 
 ## Required migration work
 
-1. Add a PostgreSQL repository adapter implementing the complete contract in `contract.js`.
+1. Add a PostgreSQL repository adapter implementing the complete contract in `contract.js`. This remains the primary blocker; the application still cannot use Supabase as its repository adapter.
 2. Add versioned PostgreSQL migrations for all entities:
    - users, sessions
    - categories, subcategories
@@ -47,7 +47,7 @@ Status: Supabase project created and initial schema applied; application adapter
    - idempotency state and the corresponding mutation must commit together;
    - audit failure must roll back critical mutations.
 4. Use PostgreSQL constraints and indexes for unique usernames/emails, invoice numbers, foreign keys, category relations, and lookup paths.
-5. Implement Supabase Storage for images with private bucket access. Persist object keys in PostgreSQL, not base64 image payloads. Add safe replacement/deletion lifecycle handling.
+5. Finish and test Supabase Storage integration for images with private bucket access. The upload/signing path has been added; persist object keys in PostgreSQL, not base64 image payloads, and add safe replacement/deletion lifecycle handling.
 6. Keep API authorization authoritative. Never expose the Supabase service-role key to Vite, browser code, or the Android app. Clients continue to call the Express API.
 7. Add PostgreSQL integration tests for concurrency, transaction rollback, idempotency, role/category isolation, invoice/payment reconciliation and audit integrity.
 8. Add explicit environment validation and a deployment health check that verifies PostgreSQL connectivity and required schema version without leaking credentials.
