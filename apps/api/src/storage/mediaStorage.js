@@ -20,6 +20,36 @@ export function createMediaStorage({
       return imageValue;
     }
 
+    if (adapter === "supabase") {
+      if (/^https:\/\//i.test(imageValue) && !imageValue.startsWith(supabaseUrl)) return imageValue;
+      const match = String(imageValue).match(DATA_URL_RE);
+      if (!match) {
+        if (/^supabase-storage:\/\//i.test(imageValue)) return imageValue;
+        throw new AppError("Supabase media storage expects an image data URL or an existing storage key.", 400, "INVALID_MEDIA");
+      }
+      if (!supabaseUrl || !supabaseServiceRoleKey) {
+        throw new AppError("Supabase Storage is selected but SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is missing.", 503, "SUPABASE_STORAGE_NOT_CONFIGURED");
+      }
+      const mimeType = match[1].toLowerCase().replace("image/jpg", "image/jpeg");
+      const ext = mimeType.split("/")[1] === "jpeg" ? "jpg" : mimeType.split("/")[1];
+      const key = `items/${encodeURIComponent(itemId)}/${randomUUID()}.${ext}`;
+      const response = await fetch(`${supabaseUrl.replace(/\/$/, "")}/storage/v1/object/stockwise-media/${key}`, {
+        method: "POST",
+        headers: {
+          apikey: supabaseServiceRoleKey,
+          Authorization: `Bearer ${supabaseServiceRoleKey}`,
+          "Content-Type": mimeType,
+          "x-upsert": "false"
+        },
+        body: Buffer.from(match[2], "base64")
+      });
+      if (!response.ok) {
+        const detail = await response.text().catch(() => "");
+        throw new AppError(`Supabase Storage upload failed (${response.status}): ${detail.slice(0, 300)}`, 502, "SUPABASE_STORAGE_UPLOAD_FAILED");
+      }
+      return `supabase-storage://stockwise-media/${key}`;
+    }
+
     if (adapter === "stratus") {
       if (/^https:\/\//i.test(imageValue) || /^stratus:\/\//i.test(imageValue)) {
         return imageValue;
@@ -62,6 +92,33 @@ export function createMediaStorage({
 
   async function resolveItemImageUrl(storedValue, expirySeconds = 300) {
     if (!storedValue) return null;
+    if (/^supabase-storage:\/\//i.test(storedValue)) {
+      if (!supabaseUrl || !supabaseServiceRoleKey) {
+        throw new AppError("Supabase Storage signing is not configured.", 503, "SUPABASE_STORAGE_NOT_CONFIGURED");
+      }
+      const withoutScheme = storedValue.slice("supabase-storage://".length);
+      const slashIdx = withoutScheme.indexOf("/");
+      if (slashIdx <= 0) return null;
+      const bucketName = withoutScheme.slice(0, slashIdx);
+      const key = withoutScheme.slice(slashIdx + 1);
+      const response = await fetch(`${supabaseUrl.replace(/\/$/, "")}/storage/v1/object/sign/${bucketName}/${key}`, {
+        method: "POST",
+        headers: {
+          apikey: supabaseServiceRoleKey,
+          Authorization: `Bearer ${supabaseServiceRoleKey}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ expiresIn: expirySeconds })
+      });
+      if (!response.ok) {
+        const detail = await response.text().catch(() => "");
+        throw new AppError(`Supabase Storage signing failed (${response.status}): ${detail.slice(0, 300)}`, 502, "SUPABASE_STORAGE_SIGN_FAILED");
+      }
+      const payload = await response.json();
+      const signedPath = payload.signedURL || payload.signedUrl;
+      if (!signedPath) throw new AppError("Supabase Storage did not return a signed URL.", 502, "SUPABASE_STORAGE_SIGN_FAILED");
+      return signedPath.startsWith("http") ? signedPath : `${supabaseUrl.replace(/\/$/, "")}/storage/v1${signedPath.startsWith("/") ? "" : "/"}${signedPath}`;
+    }
     if (!/^stratus:\/\//i.test(storedValue)) {
       return storedValue;
     }
