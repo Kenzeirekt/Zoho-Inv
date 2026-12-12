@@ -61,6 +61,7 @@ async function startServer(extraEnv = {}, targetPort = testPort, targetBaseUrl =
       ...process.env,
       PORT: String(targetPort),
       DB_PATH: testDbPath,
+      SEED_SAMPLE_DATA: "true",
       GEMINI_API_KEY: "",
       DEFAULT_MANAGER_PASSWORD: "",
       DEFAULT_USER_PASSWORD: "",
