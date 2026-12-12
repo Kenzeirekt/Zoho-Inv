@@ -50,3 +50,9 @@ export class RateLimitError extends AppError {
     this.retryAfterSeconds = retryAfterSeconds;
   }
 }
+
+export class AuditPersistenceError extends AppError {
+  constructor(message = "Required audit log could not be persisted", details = undefined) {
+    super(message, 500, "AUDIT_PERSISTENCE_FAILED", details);
+  }
+}

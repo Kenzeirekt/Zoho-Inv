@@ -38,6 +38,11 @@ import { createSupplierService } from "./services/supplierService.js";
 import { createMediaStorage } from "./storage/mediaStorage.js";
 import { DUMMY_PASSWORD_HASH, hashPassword, verifyPassword } from "./utils/crypto.js";
 import { runIdempotent } from "./utils/idempotency.js";
+import {
+  InMemoryRateLimiterStore,
+  createRateLimiter,
+  parseRateLimitConfig
+} from "./utils/rateLimiter.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const webDistPath = resolve(__dirname, "../../web/dist");
@@ -64,55 +69,28 @@ function getClientIp(req) {
   return String(raw).replace(/^::ffff:/, "") || "unknown";
 }
 
-function createSlidingWindowLimiter({ windowMs, max }) {
-  const buckets = new Map();
-  return {
-    check(key, customMessage = "Too many requests; please try again later") {
-      const now = Date.now();
-      const cutoff = now - windowMs;
-      if (buckets.size > 5000) {
-        for (const [k, stamps] of buckets.entries()) {
-          const fresh = stamps.filter((ts) => ts > cutoff);
-          if (fresh.length === 0) buckets.delete(k);
-          else buckets.set(k, fresh);
-        }
-      }
-      const existing = (buckets.get(key) || []).filter((ts) => ts > cutoff);
-      if (existing.length >= max) {
-        const oldest = existing[0] || now;
-        const retryAfterSeconds = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
-        throw new RateLimitError(customMessage, retryAfterSeconds);
-      }
-      existing.push(now);
-      buckets.set(key, existing);
-      return { remaining: Math.max(0, max - existing.length) };
-    },
-    reset(key) {
-      buckets.delete(key);
-    }
-  };
-}
+const rateLimitConfig = parseRateLimitConfig(process.env);
+const rateLimiterStore = new InMemoryRateLimiterStore();
 
-const AUTH_RATE_LIMIT_WINDOW_MS = Math.max(10_000, Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000));
-const AUTH_RATE_LIMIT_MAX = Math.max(3, Number(process.env.AUTH_RATE_LIMIT_MAX || 10));
-const API_RATE_LIMIT_MAX = Math.max(60, Number(process.env.API_RATE_LIMIT_MAX || 400));
-const AI_RATE_LIMIT_MAX = Math.max(5, Number(process.env.AI_RATE_LIMIT_MAX || 20));
-
-const authLoginLimiter = createSlidingWindowLimiter({
-  windowMs: AUTH_RATE_LIMIT_WINDOW_MS,
-  max: AUTH_RATE_LIMIT_MAX
+const authLoginLimiter = createRateLimiter({
+  windowMs: rateLimitConfig.authWindowMs,
+  max: rateLimitConfig.authMax,
+  store: rateLimiterStore
 });
-const authSetupLimiter = createSlidingWindowLimiter({
-  windowMs: 15 * 60 * 1000,
-  max: 10
+const authSetupLimiter = createRateLimiter({
+  windowMs: rateLimitConfig.setupWindowMs,
+  max: rateLimitConfig.setupMax,
+  store: rateLimiterStore
 });
-const aiLimiter = createSlidingWindowLimiter({
-  windowMs: 60 * 1000,
-  max: AI_RATE_LIMIT_MAX
+const aiLimiter = createRateLimiter({
+  windowMs: rateLimitConfig.aiWindowMs,
+  max: rateLimitConfig.aiMax,
+  store: rateLimiterStore
 });
-const apiGeneralLimiter = createSlidingWindowLimiter({
-  windowMs: 60 * 1000,
-  max: API_RATE_LIMIT_MAX
+const apiGeneralLimiter = createRateLimiter({
+  windowMs: rateLimitConfig.apiWindowMs,
+  max: rateLimitConfig.apiMax,
+  store: rateLimiterStore
 });
 
 app.use((req, res, next) => {
@@ -163,9 +141,9 @@ app.use(
 app.use(express.json({ limit: "15mb" }));
 
 // General API rate limiting (excludes /health)
-app.use("/api", (req, _res, next) => {
+app.use("/api", async (req, _res, next) => {
   try {
-    apiGeneralLimiter.check(`api:${getClientIp(req)}`, "Too many API requests; please slow down");
+    await apiGeneralLimiter.check(`api:${getClientIp(req)}`, "Too many API requests; please slow down");
     next();
   } catch (err) {
     next(err);
@@ -485,7 +463,7 @@ app.get("/api/auth/status", async (_req, res, next) => {
 
 app.post("/api/auth/setup", async (req, res, next) => {
   try {
-    authSetupLimiter.check(`setup:${getClientIp(req)}`, "Too many setup attempts; please wait before retrying");
+    await authSetupLimiter.check(`setup:${getClientIp(req)}`, "Too many setup attempts; please wait before retrying");
 
     const setupSchema = z.object({
       username: z.string().trim().min(3).max(40).regex(/^[a-zA-Z0-9._-]+$/),
@@ -500,13 +478,14 @@ app.post("/api/auth/setup", async (req, res, next) => {
     }
 
     const data = parsed.data;
+    const clientIp = getClientIp(req);
     const userRow = await repositories.transactionManager.runInTransaction(async () => {
       const count = await repositories.users.count();
       if (count > 0) {
         throw new ConflictError("Initial administrator account already exists. Please sign in.");
       }
 
-      return repositories.users.create({
+      const createdUser = await repositories.users.create({
         id: "usr_admin",
         username: data.username,
         email: data.email,
@@ -515,18 +494,21 @@ app.post("/api/auth/setup", async (req, res, next) => {
         assignedCategory: null,
         passwordHash: hashPassword(data.password)
       });
+
+      await auditService.recordStrict({
+        user: sanitizeUser(createdUser),
+        operationType: "AUTH_SETUP",
+        entityType: "user",
+        entityId: createdUser.id,
+        newValue: sanitizeUser(createdUser),
+        ipAddress: clientIp
+      });
+
+      return createdUser;
     });
 
     const user = sanitizeUser(userRow);
     const session = await createSession(userRow.id);
-    await auditService.record({
-      user,
-      operationType: "AUTH_SETUP",
-      entityType: "user",
-      entityId: user.id,
-      newValue: user,
-      ipAddress: getClientIp(req)
-    });
 
     res.status(201).json({
       token: session.token,
@@ -553,11 +535,11 @@ app.post("/api/auth/login", async (req, res, next) => {
 
     const clientIp = getClientIp(req);
     const normalizedLoginId = loginId.toLowerCase();
-    authLoginLimiter.check(
+    await authLoginLimiter.check(
       `ip:${clientIp}`,
       "Too many failed login attempts from this network. Please wait before trying again."
     );
-    authLoginLimiter.check(
+    await authLoginLimiter.check(
       `id:${normalizedLoginId}`,
       "Too many login attempts for this account. Please wait before trying again."
     );
@@ -569,7 +551,7 @@ app.post("/api/auth/login", async (req, res, next) => {
     );
 
     if (!userRow || !passwordMatches || !userRow.is_active) {
-      await auditService.record({
+      await auditService.recordBestEffort({
         user: userRow ? sanitizeUser(userRow) : { id: null, username: loginId, role: null },
         operationType: "AUTH_LOGIN_FAILURE",
         entityType: "session",
@@ -585,10 +567,10 @@ app.post("/api/auth/login", async (req, res, next) => {
       return res.status(401).json({ error: "Invalid username/email or password" });
     }
 
-    authLoginLimiter.reset(`id:${normalizedLoginId}`);
+    await authLoginLimiter.reset(`id:${normalizedLoginId}`);
     const user = sanitizeUser(userRow);
     const session = await createSession(userRow.id);
-    await auditService.record({
+    await auditService.recordBestEffort({
       user,
       operationType: "AUTH_LOGIN_SUCCESS",
       entityType: "session",
@@ -609,7 +591,7 @@ app.post("/api/auth/login", async (req, res, next) => {
 app.post("/api/auth/logout", requireAuth, async (req, res, next) => {
   try {
     await revokeSession(req.sessionTokenHash);
-    await auditService.record({
+    await auditService.recordBestEffort({
       user: req.user,
       operationType: "AUTH_LOGOUT",
       entityType: "session",
@@ -646,37 +628,41 @@ app.post("/api/users", requireAuth, requireRole(ROLES.ADMIN), async (req, res, n
     }
 
     const data = parsed.data;
-    let assignedCategory = null;
-    if (data.role === ROLES.CATEGORY_USER) {
-      if (!data.assignedCategory) {
-        throw new ValidationError("assignedCategory is required for category_user accounts");
+    const clientIp = getClientIp(req);
+    const sanitized = await repositories.transactionManager.runInTransaction(async () => {
+      let assignedCategory = null;
+      if (data.role === ROLES.CATEGORY_USER) {
+        if (!data.assignedCategory) {
+          throw new ValidationError("assignedCategory is required for category_user accounts");
+        }
+        if (!(await repositories.categories.exists(data.assignedCategory))) {
+          throw new ValidationError(`Unknown category: ${data.assignedCategory}`);
+        }
+        assignedCategory = data.assignedCategory;
       }
-      if (!(await repositories.categories.exists(data.assignedCategory))) {
-        throw new ValidationError(`Unknown category: ${data.assignedCategory}`);
-      }
-      assignedCategory = data.assignedCategory;
-    }
 
-    const id = `usr_${randomUUID().slice(0, 12)}`;
-    const created = await repositories.users.create({
-      id,
-      username: data.username,
-      email: data.email,
-      fullName: data.fullName,
-      role: data.role,
-      assignedCategory,
-      passwordHash: hashPassword(data.password)
-    });
+      const id = `usr_${randomUUID().slice(0, 12)}`;
+      const created = await repositories.users.create({
+        id,
+        username: data.username,
+        email: data.email,
+        fullName: data.fullName,
+        role: data.role,
+        assignedCategory,
+        passwordHash: hashPassword(data.password)
+      });
 
-    const sanitized = sanitizeUser(created);
-    await auditService.record({
-      user: req.user,
-      operationType: "USER_CREATE",
-      entityType: "user",
-      entityId: sanitized.id,
-      category: sanitized.assignedCategory,
-      newValue: sanitized,
-      ipAddress: getClientIp(req)
+      const cleanUser = sanitizeUser(created);
+      await auditService.recordStrict({
+        user: req.user,
+        operationType: "USER_CREATE",
+        entityType: "user",
+        entityId: cleanUser.id,
+        category: cleanUser.assignedCategory,
+        newValue: cleanUser,
+        ipAddress: clientIp
+      });
+      return cleanUser;
     });
 
     res.status(201).json({ user: sanitized });
@@ -692,78 +678,84 @@ app.patch("/api/users/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, r
       return res.status(400).json({ error: "Invalid user update payload", details: parsed.error.flatten() });
     }
 
-    const existing = await repositories.users.findById(req.params.id);
-    if (!existing) {
-      throw new NotFoundError("User not found");
-    }
-
     const data = parsed.data;
-    const nextRole = data.role ?? existing.role;
-    const nextIsActive = data.isActive !== undefined ? data.isActive : Boolean(existing.is_active);
+    const clientIp = getClientIp(req);
 
-    let nextAssignedCategory =
-      data.assignedCategory !== undefined ? data.assignedCategory : existing.assigned_category;
-    if (nextRole === ROLES.CATEGORY_USER) {
-      if (!nextAssignedCategory) {
-        throw new ValidationError("assignedCategory is required for category_user accounts");
+    const updatedUser = await repositories.transactionManager.runInTransaction(async () => {
+      const existing = await repositories.users.findById(req.params.id);
+      if (!existing) {
+        throw new NotFoundError("User not found");
       }
-      if (!(await repositories.categories.exists(nextAssignedCategory))) {
-        throw new ValidationError(`Unknown category: ${nextAssignedCategory}`);
+
+      const nextRole = data.role ?? existing.role;
+      const nextIsActive = data.isActive !== undefined ? data.isActive : Boolean(existing.is_active);
+
+      let nextAssignedCategory =
+        data.assignedCategory !== undefined ? data.assignedCategory : existing.assigned_category;
+      if (nextRole === ROLES.CATEGORY_USER) {
+        if (!nextAssignedCategory) {
+          throw new ValidationError("assignedCategory is required for category_user accounts");
+        }
+        if (!(await repositories.categories.exists(nextAssignedCategory))) {
+          throw new ValidationError(`Unknown category: ${nextAssignedCategory}`);
+        }
+      } else {
+        nextAssignedCategory = null;
       }
-    } else {
-      nextAssignedCategory = null;
-    }
 
-    if (
-      existing.role === ROLES.ADMIN &&
-      Boolean(existing.is_active) &&
-      (nextRole !== ROLES.ADMIN || !nextIsActive)
-    ) {
-      const activeAdminCount = await repositories.users.countByRole(ROLES.ADMIN, { activeOnly: true });
-      if (activeAdminCount <= 1) {
-        throw new ConflictError("Cannot demote or deactivate the last active admin account");
+      if (
+        existing.role === ROLES.ADMIN &&
+        Boolean(existing.is_active) &&
+        (nextRole !== ROLES.ADMIN || !nextIsActive)
+      ) {
+        const activeAdminCount = await repositories.users.countByRole(ROLES.ADMIN, { activeOnly: true });
+        if (activeAdminCount <= 1) {
+          throw new ConflictError("Cannot demote or deactivate the last active admin account");
+        }
       }
-    }
 
-    const updateFields = {};
-    if (data.fullName !== undefined) updateFields.fullName = data.fullName;
-    if (data.role !== undefined) updateFields.role = nextRole;
-    if (data.role !== undefined || data.assignedCategory !== undefined) {
-      updateFields.assignedCategory = nextAssignedCategory;
-    }
-    if (data.isActive !== undefined) updateFields.isActive = nextIsActive;
-    if (data.password !== undefined) updateFields.passwordHash = hashPassword(data.password);
+      const updateFields = {};
+      if (data.fullName !== undefined) updateFields.fullName = data.fullName;
+      if (data.role !== undefined) updateFields.role = nextRole;
+      if (data.role !== undefined || data.assignedCategory !== undefined) {
+        updateFields.assignedCategory = nextAssignedCategory;
+      }
+      if (data.isActive !== undefined) updateFields.isActive = nextIsActive;
+      if (data.password !== undefined) updateFields.passwordHash = hashPassword(data.password);
 
-    const updatedRow = await repositories.users.update(req.params.id, updateFields);
-    if (!updatedRow) {
-      throw new NotFoundError("User not found");
-    }
+      const updatedRow = await repositories.users.update(req.params.id, updateFields);
+      if (!updatedRow) {
+        throw new NotFoundError("User not found");
+      }
 
-    const shouldRevokeSessions =
-      data.role !== undefined ||
-      data.assignedCategory !== undefined ||
-      data.isActive !== undefined ||
-      data.password !== undefined;
+      const shouldRevokeSessions =
+        data.role !== undefined ||
+        data.assignedCategory !== undefined ||
+        data.isActive !== undefined ||
+        data.password !== undefined;
 
-    if (shouldRevokeSessions) {
-      await revokeUserSessions(req.params.id);
-    }
+      if (shouldRevokeSessions) {
+        await revokeUserSessions(req.params.id);
+      }
 
-    const previousUser = sanitizeUser(existing);
-    const updatedUser = sanitizeUser(updatedRow);
-    await auditService.record({
-      user: req.user,
-      operationType: "USER_UPDATE",
-      entityType: "user",
-      entityId: updatedUser.id,
-      category: updatedUser.assignedCategory,
-      previousValue: previousUser,
-      newValue: {
-        ...updatedUser,
-        passwordReset: Boolean(data.password),
-        sessionsRevoked: shouldRevokeSessions
-      },
-      ipAddress: getClientIp(req)
+      const previousUser = sanitizeUser(existing);
+      const cleanUpdatedUser = sanitizeUser(updatedRow);
+      await auditService.recordStrict({
+        user: req.user,
+        operationType: "USER_UPDATE",
+        entityType: "user",
+        entityId: cleanUpdatedUser.id,
+        category: cleanUpdatedUser.assignedCategory,
+        previousValue: previousUser,
+        newValue: {
+          ...cleanUpdatedUser,
+          passwordReset: Boolean(data.password),
+          sessionsRevoked: shouldRevokeSessions
+        },
+        ipAddress: clientIp
+      });
+
+      return cleanUpdatedUser;
     });
 
     res.json({ user: updatedUser });
@@ -789,15 +781,19 @@ app.post("/api/subcategories", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAG
     }
 
     const { category, subcategory } = parsed.data;
-    const result = await repositories.categories.addSubcategory(category, subcategory);
-    await auditService.record({
-      user: req.user,
-      operationType: "SUBCATEGORY_CREATE",
-      entityType: "subcategory",
-      entityId: `${result.category}:${result.subcategory}`,
-      category: result.category,
-      newValue: result,
-      ipAddress: getClientIp(req)
+    const clientIp = getClientIp(req);
+    const result = await repositories.transactionManager.runInTransaction(async () => {
+      const saved = await repositories.categories.addSubcategory(category, subcategory);
+      await auditService.recordStrict({
+        user: req.user,
+        operationType: "SUBCATEGORY_CREATE",
+        entityType: "subcategory",
+        entityId: `${saved.category}:${saved.subcategory}`,
+        category: saved.category,
+        newValue: saved,
+        ipAddress: clientIp
+      });
+      return saved;
     });
     res.status(result.alreadyExists ? 200 : 201).json(result);
   } catch (err) {
@@ -830,14 +826,18 @@ app.post("/api/suppliers", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER),
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid supplier payload", details: parsed.error.flatten() });
     }
-    const created = await supplierService.createSupplier(parsed.data);
-    await auditService.record({
-      user: req.user,
-      operationType: "SUPPLIER_CREATE",
-      entityType: "supplier",
-      entityId: created.id,
-      newValue: created,
-      ipAddress: getClientIp(req)
+    const clientIp = getClientIp(req);
+    const created = await repositories.transactionManager.runInTransaction(async () => {
+      const saved = await supplierService.createSupplier(parsed.data);
+      await auditService.recordStrict({
+        user: req.user,
+        operationType: "SUPPLIER_CREATE",
+        entityType: "supplier",
+        entityId: saved.id,
+        newValue: saved,
+        ipAddress: clientIp
+      });
+      return saved;
     });
     res.status(201).json(created);
   } catch (err) {
@@ -851,16 +851,20 @@ async function handleSupplierUpdate(req, res, next) {
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid supplier update payload", details: parsed.error.flatten() });
     }
-    const previous = await repositories.suppliers.findById(req.params.id);
-    const updated = await supplierService.updateSupplier(req.params.id, parsed.data);
-    await auditService.record({
-      user: req.user,
-      operationType: "SUPPLIER_UPDATE",
-      entityType: "supplier",
-      entityId: updated.id,
-      previousValue: previous,
-      newValue: updated,
-      ipAddress: getClientIp(req)
+    const clientIp = getClientIp(req);
+    const updated = await repositories.transactionManager.runInTransaction(async () => {
+      const previous = await repositories.suppliers.findById(req.params.id);
+      const saved = await supplierService.updateSupplier(req.params.id, parsed.data);
+      await auditService.recordStrict({
+        user: req.user,
+        operationType: "SUPPLIER_UPDATE",
+        entityType: "supplier",
+        entityId: saved.id,
+        previousValue: previous,
+        newValue: saved,
+        ipAddress: clientIp
+      });
+      return saved;
     });
     res.json(updated);
   } catch (err) {
@@ -897,31 +901,30 @@ app.post("/api/invoices", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), 
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid purchase invoice payload", details: parsed.error.flatten() });
     }
-    let createdResult = null;
+    const clientIp = getClientIp(req);
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 201,
-      action: async () => {
-        createdResult = await purchasingService.createInvoice(parsed.data, req.user);
-        return createdResult;
-      }
+      action: async () =>
+        repositories.transactionManager.runInTransaction(async () => {
+          const createdResult = await purchasingService.createInvoice(parsed.data, req.user);
+          await auditService.recordStrict({
+            user: req.user,
+            operationType: "INVOICE_CREATE",
+            entityType: "purchase_invoice",
+            entityId: createdResult.invoice.id,
+            newValue: {
+              invoice: createdResult.invoice,
+              lineCount: createdResult.lines.length,
+              paymentCount: createdResult.payments.length
+            },
+            ipAddress: clientIp
+          });
+          return createdResult;
+        })
     });
-    if (!res.getHeader("Idempotency-Replayed") && createdResult) {
-      await auditService.record({
-        user: req.user,
-        operationType: "INVOICE_CREATE",
-        entityType: "purchase_invoice",
-        entityId: createdResult.invoice.id,
-        newValue: {
-          invoice: createdResult.invoice,
-          lineCount: createdResult.lines.length,
-          paymentCount: createdResult.payments.length
-        },
-        ipAddress: getClientIp(req)
-      });
-    }
   } catch (err) {
     next(err);
   }
@@ -933,16 +936,20 @@ async function handleUpdateInvoice(req, res, next) {
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid purchase invoice update payload", details: parsed.error.flatten() });
     }
-    const previous = await repositories.purchaseInvoices.findById(req.params.id);
-    const result = await purchasingService.updateInvoice(req.params.id, parsed.data, req.user);
-    await auditService.record({
-      user: req.user,
-      operationType: "INVOICE_UPDATE",
-      entityType: "purchase_invoice",
-      entityId: result.invoice.id,
-      previousValue: previous,
-      newValue: result.invoice,
-      ipAddress: getClientIp(req)
+    const clientIp = getClientIp(req);
+    const result = await repositories.transactionManager.runInTransaction(async () => {
+      const previous = await repositories.purchaseInvoices.findById(req.params.id);
+      const updatedResult = await purchasingService.updateInvoice(req.params.id, parsed.data, req.user);
+      await auditService.recordStrict({
+        user: req.user,
+        operationType: "INVOICE_UPDATE",
+        entityType: "purchase_invoice",
+        entityId: updatedResult.invoice.id,
+        previousValue: previous,
+        newValue: updatedResult.invoice,
+        ipAddress: clientIp
+      });
+      return updatedResult;
     });
     res.json(result);
   } catch (err) {
@@ -959,31 +966,30 @@ app.post("/api/invoices/:id/payments", requireAuth, requireRole(ROLES.ADMIN, ROL
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid payment payload", details: parsed.error.flatten() });
     }
-    let paymentResult = null;
+    const clientIp = getClientIp(req);
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 201,
-      action: async () => {
-        paymentResult = await purchasingService.addPaymentToInvoice(req.params.id, parsed.data, req.user);
-        return paymentResult;
-      }
+      action: async () =>
+        repositories.transactionManager.runInTransaction(async () => {
+          const paymentResult = await purchasingService.addPaymentToInvoice(req.params.id, parsed.data, req.user);
+          await auditService.recordStrict({
+            user: req.user,
+            operationType: "PAYMENT_RECORD",
+            entityType: "payment",
+            entityId: paymentResult.payment.id,
+            newValue: {
+              invoiceId: paymentResult.invoice.id,
+              invoiceStatus: paymentResult.invoice.status,
+              payment: paymentResult.payment
+            },
+            ipAddress: clientIp
+          });
+          return paymentResult;
+        })
     });
-    if (!res.getHeader("Idempotency-Replayed") && paymentResult) {
-      await auditService.record({
-        user: req.user,
-        operationType: "PAYMENT_RECORD",
-        entityType: "payment",
-        entityId: paymentResult.payment.id,
-        newValue: {
-          invoiceId: paymentResult.invoice.id,
-          invoiceStatus: paymentResult.invoice.status,
-          payment: paymentResult.payment
-        },
-        ipAddress: getClientIp(req)
-      });
-    }
   } catch (err) {
     next(err);
   }
@@ -1011,7 +1017,7 @@ app.get("/api/audit-logs", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER),
 // AI Voice & Image Endpoints
 app.post("/api/ai/transcribe-voice", requireAuth, async (req, res, next) => {
   try {
-    aiLimiter.check(`ai:${req.user.id}`, "AI rate limit exceeded; please wait a moment");
+    await aiLimiter.check(`ai:${req.user.id}`, "AI rate limit exceeded; please wait a moment");
   } catch (err) {
     return next(err);
   }
@@ -1067,7 +1073,7 @@ app.post("/api/ai/transcribe-voice", requireAuth, async (req, res, next) => {
 
 app.post("/api/ai/analyze-voice", requireAuth, async (req, res, next) => {
   try {
-    aiLimiter.check(`ai:${req.user.id}`, "AI rate limit exceeded; please wait a moment");
+    await aiLimiter.check(`ai:${req.user.id}`, "AI rate limit exceeded; please wait a moment");
   } catch (err) {
     return next(err);
   }
@@ -1153,7 +1159,7 @@ Preserve native script for description/transcription where spoken.`
 
 app.post("/api/ai/analyze-image", requireAuth, async (req, res, next) => {
   try {
-    aiLimiter.check(`ai:${req.user.id}`, "AI rate limit exceeded; please wait a moment");
+    await aiLimiter.check(`ai:${req.user.id}`, "AI rate limit exceeded; please wait a moment");
   } catch (err) {
     return next(err);
   }
@@ -1268,28 +1274,27 @@ app.post("/api/items", requireAuth, async (req, res, next) => {
       return res.status(400).json({ error: "Invalid item", details: parsed.error.flatten() });
     }
 
-    let createdItem = null;
+    const clientIp = getClientIp(req);
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 201,
-      action: async () => {
-        createdItem = await inventoryService.createItem(parsed.data, req.user);
-        return createdItem;
-      }
+      action: async () =>
+        repositories.transactionManager.runInTransaction(async () => {
+          const createdItem = await inventoryService.createItem(parsed.data, req.user);
+          await auditService.recordStrict({
+            user: req.user,
+            operationType: "ITEM_CREATE",
+            entityType: "inventory_item",
+            entityId: createdItem.id,
+            category: createdItem.category,
+            newValue: createdItem,
+            ipAddress: clientIp
+          });
+          return createdItem;
+        })
     });
-    if (!res.getHeader("Idempotency-Replayed") && createdItem) {
-      await auditService.record({
-        user: req.user,
-        operationType: "ITEM_CREATE",
-        entityType: "inventory_item",
-        entityId: createdItem.id,
-        category: createdItem.category,
-        newValue: createdItem,
-        ipAddress: getClientIp(req)
-      });
-    }
   } catch (err) {
     next(err);
   }
@@ -1308,17 +1313,21 @@ app.patch("/api/items/:id", requireAuth, async (req, res, next) => {
       return res.status(400).json({ error: "Invalid item update", details: parsed.error.flatten() });
     }
 
-    const previous = await repositories.inventory.findById(req.params.id);
-    const updated = await inventoryService.updateItemMetadata(req.params.id, parsed.data, req.user);
-    await auditService.record({
-      user: req.user,
-      operationType: "ITEM_METADATA_UPDATE",
-      entityType: "inventory_item",
-      entityId: updated.id,
-      category: updated.category,
-      previousValue: previous,
-      newValue: updated,
-      ipAddress: getClientIp(req)
+    const clientIp = getClientIp(req);
+    const updated = await repositories.transactionManager.runInTransaction(async () => {
+      const previous = await repositories.inventory.findById(req.params.id);
+      const saved = await inventoryService.updateItemMetadata(req.params.id, parsed.data, req.user);
+      await auditService.recordStrict({
+        user: req.user,
+        operationType: "ITEM_METADATA_UPDATE",
+        entityType: "inventory_item",
+        entityId: saved.id,
+        category: saved.category,
+        previousValue: previous,
+        newValue: saved,
+        ipAddress: clientIp
+      });
+      return saved;
     });
     res.json(updated);
   } catch (err) {
@@ -1342,35 +1351,34 @@ app.post("/api/items/:id/adjustments", requireAuth, async (req, res, next) => {
       return res.status(400).json({ error: "Invalid stock adjustment", details: parsed.error.flatten() });
     }
 
-    let adjustmentResult = null;
+    const clientIp = getClientIp(req);
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 201,
-      action: async () => {
-        adjustmentResult = await inventoryService.adjustItemStock(req.params.id, parsed.data, req.user);
-        return adjustmentResult;
-      }
+      action: async () =>
+        repositories.transactionManager.runInTransaction(async () => {
+          const adjustmentResult = await inventoryService.adjustItemStock(req.params.id, parsed.data, req.user);
+          await auditService.recordStrict({
+            user: req.user,
+            operationType: "STOCK_ADJUSTMENT",
+            entityType: "stock_movement",
+            entityId: adjustmentResult.movement?.id || req.params.id,
+            category: adjustmentResult.item?.category || null,
+            previousValue: adjustmentResult.movement
+              ? { quantity: adjustmentResult.movement.quantityBefore }
+              : null,
+            newValue: {
+              quantity: adjustmentResult.movement?.quantityAfter ?? adjustmentResult.item?.quantity,
+              movementType: adjustmentResult.movement?.movementType,
+              reason: parsed.data.reason
+            },
+            ipAddress: clientIp
+          });
+          return adjustmentResult;
+        })
     });
-    if (!res.getHeader("Idempotency-Replayed") && adjustmentResult) {
-      await auditService.record({
-        user: req.user,
-        operationType: "STOCK_ADJUSTMENT",
-        entityType: "stock_movement",
-        entityId: adjustmentResult.movement?.id || req.params.id,
-        category: adjustmentResult.item?.category || null,
-        previousValue: adjustmentResult.movement
-          ? { quantity: adjustmentResult.movement.quantityBefore }
-          : null,
-        newValue: {
-          quantity: adjustmentResult.movement?.quantityAfter ?? adjustmentResult.item?.quantity,
-          movementType: adjustmentResult.movement?.movementType,
-          reason: parsed.data.reason
-        },
-        ipAddress: getClientIp(req)
-      });
-    }
   } catch (err) {
     next(err);
   }
@@ -1383,33 +1391,32 @@ app.post("/api/items/:id/transfer", requireAuth, async (req, res, next) => {
       return res.status(400).json({ error: "Invalid stock transfer", details: parsed.error.flatten() });
     }
 
-    let transferResult = null;
+    const clientIp = getClientIp(req);
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 201,
-      action: async () => {
-        transferResult = await inventoryService.transferItemStock(req.params.id, parsed.data, req.user);
-        return transferResult;
-      }
+      action: async () =>
+        repositories.transactionManager.runInTransaction(async () => {
+          const transferResult = await inventoryService.transferItemStock(req.params.id, parsed.data, req.user);
+          await auditService.recordStrict({
+            user: req.user,
+            operationType: "STOCK_TRANSFER",
+            entityType: "stock_transfer",
+            entityId: transferResult.transferId,
+            category: transferResult.sourceItem?.category || null,
+            newValue: {
+              sourceItemId: transferResult.sourceItem?.id,
+              destinationItemId: transferResult.destinationItem?.id,
+              quantity: parsed.data.quantity,
+              reason: parsed.data.reason
+            },
+            ipAddress: clientIp
+          });
+          return transferResult;
+        })
     });
-    if (!res.getHeader("Idempotency-Replayed") && transferResult) {
-      await auditService.record({
-        user: req.user,
-        operationType: "STOCK_TRANSFER",
-        entityType: "stock_transfer",
-        entityId: transferResult.transferId,
-        category: transferResult.sourceItem?.category || null,
-        newValue: {
-          sourceItemId: transferResult.sourceItem?.id,
-          destinationItemId: transferResult.destinationItem?.id,
-          quantity: parsed.data.quantity,
-          reason: parsed.data.reason
-        },
-        ipAddress: getClientIp(req)
-      });
-    }
   } catch (err) {
     next(err);
   }
@@ -1438,35 +1445,34 @@ app.post("/api/movements/:id/reverse", requireAuth, async (req, res, next) => {
       throw new ForbiddenError("Category users can only reverse stock movements they created");
     }
 
-    let reversalResult = null;
+    const clientIp = getClientIp(req);
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 201,
-      action: async () => {
-        reversalResult = await stockMovementService.reverseMovement(req.params.id, {
-          reason: parsed.data.reason,
-          createdBy: req.user.id
-        });
-        return reversalResult;
-      }
+      action: async () =>
+        repositories.transactionManager.runInTransaction(async () => {
+          const reversalResult = await stockMovementService.reverseMovement(req.params.id, {
+            reason: parsed.data.reason,
+            createdBy: req.user.id
+          });
+          await auditService.recordStrict({
+            user: req.user,
+            operationType: "MOVEMENT_REVERSAL",
+            entityType: "stock_movement",
+            entityId: reversalResult.movement?.id || req.params.id,
+            category: item.category,
+            previousValue: { reversedMovementId: original.id, quantity: reversalResult.movement?.quantityBefore },
+            newValue: {
+              quantity: reversalResult.movement?.quantityAfter,
+              movementType: reversalResult.movement?.movementType
+            },
+            ipAddress: clientIp
+          });
+          return reversalResult;
+        })
     });
-    if (!res.getHeader("Idempotency-Replayed") && reversalResult) {
-      await auditService.record({
-        user: req.user,
-        operationType: "MOVEMENT_REVERSAL",
-        entityType: "stock_movement",
-        entityId: reversalResult.movement?.id || req.params.id,
-        category: item.category,
-        previousValue: { reversedMovementId: original.id, quantity: reversalResult.movement?.quantityBefore },
-        newValue: {
-          quantity: reversalResult.movement?.quantityAfter,
-          movementType: reversalResult.movement?.movementType
-        },
-        ipAddress: getClientIp(req)
-      });
-    }
   } catch (err) {
     next(err);
   }
@@ -1480,31 +1486,30 @@ app.post("/api/items/:id/reconciliation", requireAuth, async (req, res, next) =>
       return res.status(400).json({ error: "Invalid reconciliation", details: parsed.error.flatten() });
     }
 
-    let reconcileResult = null;
+    const clientIp = getClientIp(req);
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 201,
-      action: async () => {
-        reconcileResult = await purchasingService.reconcileSingleItem(req.params.id, parsed.data, req.user, {
-          isUpdate: false
-        });
-        return reconcileResult;
-      }
+      action: async () =>
+        repositories.transactionManager.runInTransaction(async () => {
+          const reconcileResult = await purchasingService.reconcileSingleItem(req.params.id, parsed.data, req.user, {
+            isUpdate: false
+          });
+          const reconciledItem = await repositories.inventory.findById(req.params.id);
+          await auditService.recordStrict({
+            user: req.user,
+            operationType: "RECONCILIATION_SAVE",
+            entityType: "purchase_invoice",
+            entityId: reconcileResult.invoiceId,
+            category: reconciledItem?.category || null,
+            newValue: reconcileResult,
+            ipAddress: clientIp
+          });
+          return reconcileResult;
+        })
     });
-    if (!res.getHeader("Idempotency-Replayed") && reconcileResult) {
-      const reconciledItem = await repositories.inventory.findById(req.params.id);
-      await auditService.record({
-        user: req.user,
-        operationType: "RECONCILIATION_SAVE",
-        entityType: "purchase_invoice",
-        entityId: reconcileResult.invoiceId,
-        category: reconciledItem?.category || null,
-        newValue: reconcileResult,
-        ipAddress: getClientIp(req)
-      });
-    }
   } catch (err) {
     next(err);
   }
@@ -1517,31 +1522,30 @@ async function handleUpdateReconciliation(req, res, next) {
       return res.status(400).json({ error: "Invalid reconciliation", details: parsed.error.flatten() });
     }
 
-    let reconcileResult = null;
+    const clientIp = getClientIp(req);
     await runIdempotent({
       req,
       res,
       repositories,
       statusCode: 200,
-      action: async () => {
-        reconcileResult = await purchasingService.reconcileSingleItem(req.params.id, parsed.data, req.user, {
-          isUpdate: true
-        });
-        return reconcileResult;
-      }
+      action: async () =>
+        repositories.transactionManager.runInTransaction(async () => {
+          const reconcileResult = await purchasingService.reconcileSingleItem(req.params.id, parsed.data, req.user, {
+            isUpdate: true
+          });
+          const reconciledItem = await repositories.inventory.findById(req.params.id);
+          await auditService.recordStrict({
+            user: req.user,
+            operationType: "RECONCILIATION_SAVE",
+            entityType: "purchase_invoice",
+            entityId: reconcileResult.invoiceId,
+            category: reconciledItem?.category || null,
+            newValue: reconcileResult,
+            ipAddress: clientIp
+          });
+          return reconcileResult;
+        })
     });
-    if (!res.getHeader("Idempotency-Replayed") && reconcileResult) {
-      const reconciledItem = await repositories.inventory.findById(req.params.id);
-      await auditService.record({
-        user: req.user,
-        operationType: "RECONCILIATION_SAVE",
-        entityType: "purchase_invoice",
-        entityId: reconcileResult.invoiceId,
-        category: reconciledItem?.category || null,
-        newValue: reconcileResult,
-        ipAddress: getClientIp(req)
-      });
-    }
   } catch (err) {
     next(err);
   }
@@ -1578,7 +1582,7 @@ app.use(async (error, req, res, _next) => {
     });
   }
   if (error instanceof ForbiddenError) {
-    await auditService.record({
+    await auditService.recordBestEffort({
       user: req.user || null,
       operationType: "AUTHZ_DENIED",
       entityType: "http_route",

@@ -7,6 +7,12 @@ import {
   getSyncQueueStorageKey,
   processScopedSyncQueue
 } from "./syncQueueUtils.js";
+import {
+  isHttpsRequiredForConnection,
+  isLocalhostUrl,
+  normalizeServerUrl,
+  resolveInitialServerUrl
+} from "./serverUrlUtils.js";
 
 const DEFAULT_SUBCATEGORIES = {
   "Food & Beverage": ["Grains & Pulses", "Oils", "Sweeteners", "Beverages", "Cereal", "Spices", "Dairy & Bakery", "Snacks"],
@@ -92,30 +98,37 @@ const isCapacitorNative = () =>
       window.location.protocol === "capacitor:")
   );
 
+const getWebRuntimeContext = () => ({
+  isNative: isCapacitorNative(),
+  pageProtocol: typeof window !== "undefined" ? window.location.protocol : "https:",
+  pageHostname: typeof window !== "undefined" ? window.location.hostname : ""
+});
+
 const isHostedRemoteWeb = () =>
   typeof window !== "undefined" &&
   !isCapacitorNative() &&
   window.location.protocol === "https:" &&
   !["localhost", "127.0.0.1"].includes(window.location.hostname);
 
-const isLocalhostUrl = (url) =>
-  /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(String(url || "").trim().replace(/\/+$/, ""));
-
 function resolveInitialApiBaseUrl() {
   let saved = "";
   try {
     saved = (typeof localStorage !== "undefined" && localStorage.getItem(STORAGE_KEYS.apiBase)) || "";
   } catch (_) {}
-  if (isHostedRemoteWeb() && isLocalhostUrl(saved)) {
+
+  const envBase = (typeof import.meta !== "undefined" && import.meta.env?.VITE_STOCKWISE_API_BASE) || "";
+  const resolved = resolveInitialServerUrl({
+    savedUrl: saved,
+    envUrl: envBase,
+    runtimeContext: getWebRuntimeContext()
+  });
+
+  if (resolved.clearedInvalidSavedUrl) {
     try {
       localStorage.removeItem(STORAGE_KEYS.apiBase);
     } catch (_) {}
-    saved = "";
   }
-  const envBase = (typeof import.meta !== "undefined" && import.meta.env?.VITE_STOCKWISE_API_BASE) || "";
-  if (saved) return saved;
-  if (isHostedRemoteWeb() && isLocalhostUrl(envBase)) return "";
-  return envBase;
+  return resolved.apiBaseUrl;
 }
 
 state.apiBaseUrl = resolveInitialApiBaseUrl();
@@ -190,12 +203,7 @@ function hasBusinessWideAccess(user = state.user) {
 }
 
 function normalizeApiBase(url) {
-  const trimmed = String(url || "").trim().replace(/\/+$/, "");
-  if (!trimmed) return "";
-  if (!/^https?:\/\//i.test(trimmed)) {
-    throw new Error("Server URL must start with http:// or https://");
-  }
-  return trimmed;
+  return normalizeServerUrl(url, getWebRuntimeContext());
 }
 
 function getApiRoot() {
@@ -632,7 +640,7 @@ function renderAuthScreen() {
                 <span style="font-size:11px;color:var(--muted)">${isCapacitorNative() ? "Android Remote API" : "API Endpoint"}</span>
               </div>
               <div class="field" style="margin-bottom:10px">
-                <label>Backend Server URL (leave blank for same-origin web)</label>
+                <label>${isHttpsRequiredForConnection(getWebRuntimeContext()) ? "Backend Server URL (HTTPS required in production/Android; blank = same-origin web)" : "Backend Server URL (leave blank for same-origin web)"}</label>
                 <input id="auth-api-base" value="${esc(state.apiBaseUrl)}" placeholder="Blank = current server (or enter https://... for mobile)" />
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -1522,6 +1530,9 @@ async function testServerConnection(inputSelector) {
   const input = document.querySelector(inputSelector);
   try {
     const normalized = normalizeApiBase(input?.value || "");
+    if (isCapacitorNative() && !normalized) {
+      throw new Error("Android production builds require an HTTPS backend URL (https://...).");
+    }
     if (isHostedRemoteWeb() && isLocalhostUrl(normalized)) {
       throw new Error("Cannot reach http://localhost from a hosted HTTPS web page. Clear the URL (leave blank) for same-origin web.");
     }
@@ -1549,6 +1560,9 @@ function saveServerBaseUrl(inputSelector) {
   const input = document.querySelector(inputSelector);
   try {
     const normalized = normalizeApiBase(input?.value || "");
+    if (isCapacitorNative() && !normalized) {
+      throw new Error("Android production builds require an HTTPS backend URL (https://...).");
+    }
     if (isHostedRemoteWeb() && isLocalhostUrl(normalized)) {
       throw new Error("Leave Backend Server URL blank on hosted web preview (localhost:3000 is blocked on HTTPS pages).");
     }

@@ -1369,6 +1369,11 @@ export function createCatalystRepositories({ getCatalystApp, tables = CATALYST_T
         error_message: errorMessage ? String(errorMessage).slice(0, 500) : null,
         ip_address: ipAddress ? String(ipAddress).slice(0, 100) : null
       });
+      if (inserted?.ROWID) {
+        registerCompensation(async () => {
+          await getTable(tables.auditLogs).deleteRow(inserted.ROWID);
+        }, `delete audit_logs ${id}`);
+      }
       return mapCatalystAuditRow(inserted);
     },
     async list({ userId = null, operationType = null, entityType = null, entityId = null, status = null, limit = 100 } = {}) {

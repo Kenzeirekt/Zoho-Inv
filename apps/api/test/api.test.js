@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -12,14 +12,31 @@ import {
   runMigrationsOn,
   seedInitialDataOn
 } from "../src/database.js";
-import { CompensationFailedError, ConflictError } from "../src/errors.js";
+import {
+  AuditPersistenceError,
+  CompensationFailedError,
+  ConflictError,
+  RateLimitError
+} from "../src/errors.js";
 import { createCatalystRepositories, CatalystNotConfiguredError } from "../src/repositories/catalyst/createCatalystRepositories.js";
 import { assertRepositoryContract } from "../src/repositories/contract.js";
 import { createSqliteRepositories } from "../src/repositories/sqlite/createSqliteRepositories.js";
+import { createAuditService } from "../src/services/auditService.js";
 import { createPurchasingService } from "../src/services/purchasingService.js";
 import { MOVEMENT_TYPES, createStockMovementService } from "../src/services/stockMovementService.js";
 import { createSupplierService } from "../src/services/supplierService.js";
 import { createMediaStorage } from "../src/storage/mediaStorage.js";
+import {
+  InMemoryRateLimiterStore,
+  createRateLimiter,
+  parseBoundedPositiveInt,
+  parseRateLimitConfig
+} from "../src/utils/rateLimiter.js";
+import {
+  isHttpsRequiredForConnection,
+  normalizeServerUrl,
+  resolveInitialServerUrl
+} from "../../web/serverUrlUtils.js";
 import {
   createScopedQueueEntry,
   filterQueueForUser,
@@ -2127,5 +2144,362 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     assert.equal(res403.sessionExpired, false);
     assert.equal(res403.remaining.length, 1);
     assert.equal(res403.remaining[0].authBlocked, true);
+  });
+
+  test("Batch 3.1: Critical audit failure rolls back mutations, blocks false success, and preserves idempotency retry", async () => {
+    const adminAuth = { Authorization: `Bearer ${adminToken}` };
+    const mgrAuth = { Authorization: `Bearer ${managerToken}` };
+
+    // 1. Service-level contract: recordStrict throws AuditPersistenceError; recordBestEffort logs & returns null
+    const strictFailSvc = createAuditService({
+      auditLogs: {
+        record: async () => {
+          throw new Error("Disk full");
+        },
+        list: async () => []
+      }
+    });
+    await assert.rejects(
+      () =>
+        strictFailSvc.recordStrict({
+          user: { id: "usr_admin", username: "admin", role: "admin" },
+          operationType: "STOCK_ADJUSTMENT"
+        }),
+      AuditPersistenceError
+    );
+    const nullReturnSvc = createAuditService({
+      auditLogs: {
+        record: async () => null,
+        list: async () => []
+      }
+    });
+    await assert.rejects(
+      () =>
+        nullReturnSvc.recordStrict({
+          user: { id: "usr_admin", username: "admin", role: "admin" },
+          operationType: "PAYMENT_RECORD"
+        }),
+      AuditPersistenceError
+    );
+    assert.equal(
+      await strictFailSvc.recordBestEffort({
+        user: null,
+        operationType: "AUTH_LOGIN_FAILURE",
+        status: "failure"
+      }),
+      null
+    );
+
+    // 2. HTTP end-to-end rollback checks against real Express + SQLite
+    const riyaLogin = await apiReq("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ identifier: "riya_cat", password: "CategoryUser#2026" })
+    });
+    assert.equal(riyaLogin.status, 200);
+    const riyaAuth = { Authorization: `Bearer ${riyaLogin.json.token}` };
+
+    const invDetailBefore = await apiReq(`/api/invoices/${multiLineInvoiceId}`, { headers: mgrAuth });
+    assert.equal(invDetailBefore.status, 200);
+    const itemsBefore = await apiReq("/api/items", { headers: mgrAuth });
+    assert.equal(itemsBefore.status, 200);
+    const targetItemBefore = await apiReq(`/api/items/${createdFoodItemId}`, { headers: mgrAuth });
+    assert.equal(targetItemBefore.status, 200);
+    const firstMoveId = targetItemBefore.json.movements[0].id;
+
+    // Create a fresh unpaid invoice for payment rollback testing
+    const unpaidInvRes = await apiReq("/api/invoices", {
+      method: "POST",
+      headers: mgrAuth,
+      body: JSON.stringify({
+        invoiceNumber: `INV-AUD-TEST-${Date.now()}`,
+        invoiceDate: "2026-12-12",
+        supplierId: createdSupplierId,
+        purchaseMethod: "Cash",
+        lines: [{ inventoryItemId: createdFoodItemId, invoicedQuantity: 1, unitPrice: 300 }],
+        payments: []
+      })
+    });
+    assert.equal(unpaidInvRes.status, 201);
+    const unpaidInvId = unpaidInvRes.json.invoice.id;
+
+    const triggerDb = new DatabaseSync(testDbPath);
+    try {
+      triggerDb.exec(`
+        CREATE TRIGGER trg_test_block_critical_audit
+        BEFORE INSERT ON audit_logs
+        WHEN NEW.operation_type IN (
+          'ITEM_CREATE',
+          'ITEM_METADATA_UPDATE',
+          'STOCK_ADJUSTMENT',
+          'STOCK_TRANSFER',
+          'MOVEMENT_REVERSAL',
+          'INVOICE_CREATE',
+          'INVOICE_UPDATE',
+          'PAYMENT_RECORD',
+          'USER_UPDATE'
+        )
+        BEGIN
+          SELECT RAISE(ABORT, 'Simulated audit subsystem failure');
+        END;
+      `);
+
+      // a) Stock creation fails & rolls back (with Idempotency-Key so retry can also be verified)
+      const createRes = await apiReq("/api/items", {
+        method: "POST",
+        headers: { ...mgrAuth, "Idempotency-Key": "audit-rollback-create-1" },
+        body: JSON.stringify({
+          description: "Should Rollback Item",
+          category: "Food & Beverage",
+          subcategory: "Grains & Pulses",
+          quantity: 12,
+          unit: "kg",
+          location: "Main Warehouse",
+          enteredAt: "2026-12-12"
+        })
+      });
+      assert.equal(createRes.status, 500);
+      assert.equal(createRes.json.code, "AUDIT_PERSISTENCE_FAILED");
+
+      // b) Stock adjustment fails & rolls back
+      const adjRes = await apiReq(`/api/items/${createdFoodItemId}/adjustments`, {
+        method: "POST",
+        headers: { ...mgrAuth, "Idempotency-Key": "audit-rollback-adj-1" },
+        body: JSON.stringify({ quantityDelta: 9, reason: "Audit fail rollback check" })
+      });
+      assert.equal(adjRes.status, 500);
+      assert.equal(adjRes.json.code, "AUDIT_PERSISTENCE_FAILED");
+
+      // c) Stock transfer fails & rolls back both sides
+      const trfRes = await apiReq(`/api/items/${createdFoodItemId}/transfer`, {
+        method: "POST",
+        headers: mgrAuth,
+        body: JSON.stringify({ destinationLocation: "Cold Storage", quantity: 1, reason: "Transfer rollback" })
+      });
+      assert.equal(trfRes.status, 500);
+      assert.equal(trfRes.json.code, "AUDIT_PERSISTENCE_FAILED");
+
+      // d) Movement reversal fails & rolls back
+      const revRes = await apiReq(`/api/movements/${firstMoveId}/reverse`, {
+        method: "POST",
+        headers: mgrAuth,
+        body: JSON.stringify({ reason: "Reversal rollback" })
+      });
+      assert.equal(revRes.status, 500);
+      assert.equal(revRes.json.code, "AUDIT_PERSISTENCE_FAILED");
+
+      // e) Invoice create fails & rolls back
+      const invCreateRes = await apiReq("/api/invoices", {
+        method: "POST",
+        headers: mgrAuth,
+        body: JSON.stringify({
+          invoiceNumber: `INV-FAIL-${Date.now()}`,
+          invoiceDate: "2026-12-12",
+          supplierId: createdSupplierId,
+          purchaseMethod: "Cash",
+          receiveIntoStock: true,
+          lines: [{ inventoryItemId: createdFoodItemId, invoicedQuantity: 3, unitPrice: 100 }],
+          payments: []
+        })
+      });
+      assert.equal(invCreateRes.status, 500);
+      assert.equal(invCreateRes.json.code, "AUDIT_PERSISTENCE_FAILED");
+
+      // f) Invoice update fails & rolls back
+      const invUpdateRes = await apiReq(`/api/invoices/${unpaidInvId}`, {
+        method: "PATCH",
+        headers: mgrAuth,
+        body: JSON.stringify({ notes: "MUST_NOT_COMMIT" })
+      });
+      assert.equal(invUpdateRes.status, 500);
+      assert.equal(invUpdateRes.json.code, "AUDIT_PERSISTENCE_FAILED");
+
+      // g) Payment fails & rolls back
+      const payRes = await apiReq(`/api/invoices/${unpaidInvId}/payments`, {
+        method: "POST",
+        headers: mgrAuth,
+        body: JSON.stringify({
+          paymentDate: "2026-12-12",
+          paymentMethod: "UPI",
+          paymentSource: "Bank",
+          amount: 150,
+          transactionReference: "FAIL-TX-1"
+        })
+      });
+      assert.equal(payRes.status, 500);
+      assert.equal(payRes.json.code, "AUDIT_PERSISTENCE_FAILED");
+
+      // h) User role/category/status update fails & rolls back (including session revocation!)
+      const userPatchRes = await apiReq(`/api/users/${categoryUserId}`, {
+        method: "PATCH",
+        headers: adminAuth,
+        body: JSON.stringify({ role: "manager", isActive: false })
+      });
+      assert.equal(userPatchRes.status, 500);
+      assert.equal(userPatchRes.json.code, "AUDIT_PERSISTENCE_FAILED");
+
+      // Verify ZERO rolled-back state mutated
+      const itemsAfter = await apiReq("/api/items", { headers: mgrAuth });
+      assert.equal(itemsAfter.json.some((i) => i.description === "Should Rollback Item"), false);
+
+      const targetItemAfter = await apiReq(`/api/items/${createdFoodItemId}`, { headers: mgrAuth });
+      assert.equal(targetItemAfter.json.item.quantity, targetItemBefore.json.item.quantity);
+      assert.equal(targetItemAfter.json.movements.length, targetItemBefore.json.movements.length);
+
+      const unpaidAfter = await apiReq(`/api/invoices/${unpaidInvId}`, { headers: mgrAuth });
+      assert.equal(unpaidAfter.json.invoice.notes, null);
+      assert.equal(unpaidAfter.json.invoice.status, "pending");
+      assert.equal(unpaidAfter.json.payments.length, 0);
+
+      // Riya's role, category, active flag, and existing session remain intact
+      const riyaMe = await apiReq("/api/auth/me", { headers: riyaAuth });
+      assert.equal(riyaMe.status, 200);
+      assert.equal(riyaMe.json.user.role, "category_user");
+      assert.equal(riyaMe.json.user.assignedCategory, "Food & Beverage");
+      assert.equal(riyaMe.json.user.isActive, true);
+    } finally {
+      triggerDb.exec("DROP TRIGGER IF EXISTS trg_test_block_critical_audit;");
+      triggerDb.close();
+    }
+
+    // Retrying the previously failed Idempotency-Key after audit recovery succeeds cleanly & persists audit log
+    const retryCreate = await apiReq("/api/items", {
+      method: "POST",
+      headers: { ...mgrAuth, "Idempotency-Key": "audit-rollback-create-1" },
+      body: JSON.stringify({
+        description: "Should Rollback Item",
+        category: "Food & Beverage",
+        subcategory: "Grains & Pulses",
+        quantity: 12,
+        unit: "kg",
+        location: "Main Warehouse",
+        enteredAt: "2026-12-12"
+      })
+    });
+    assert.equal(retryCreate.status, 201);
+    const retryAudit = await apiReq(`/api/audit-logs?entityId=${encodeURIComponent(retryCreate.json.id)}`, {
+      headers: adminAuth
+    });
+    assert.equal(retryAudit.status, 200);
+    assert.ok(retryAudit.json.logs.some((l) => l.operationType === "ITEM_CREATE"));
+  });
+
+  test("Batch 3.1: Rate-limiter bounded config defaults and pluggable store abstraction", async () => {
+    const fallback = { default: 10, min: 1, max: 500 };
+    assert.equal(parseBoundedPositiveInt(undefined, fallback), 10);
+    assert.equal(parseBoundedPositiveInt("abc", fallback), 10);
+    assert.equal(parseBoundedPositiveInt("0", fallback), 10);
+    assert.equal(parseBoundedPositiveInt("-25", fallback), 10);
+    assert.equal(parseBoundedPositiveInt("Infinity", fallback), 10);
+    assert.equal(parseBoundedPositiveInt("NaN", fallback), 10);
+    assert.equal(parseBoundedPositiveInt("999999", fallback), 500);
+    assert.equal(parseBoundedPositiveInt("7.9", fallback), 7);
+
+    const parsed = parseRateLimitConfig({
+      AUTH_RATE_LIMIT_WINDOW_MS: "-100",
+      AUTH_RATE_LIMIT_MAX: "not-a-number",
+      API_RATE_LIMIT_MAX: "9999999",
+      AI_RATE_LIMIT_MAX: "0"
+    });
+    assert.equal(parsed.authWindowMs, 900_000);
+    assert.equal(parsed.authMax, 10);
+    assert.equal(parsed.apiMax, 10_000);
+    assert.equal(parsed.aiMax, 20);
+
+    // Custom async shared-store implementation works seamlessly with createRateLimiter
+    const counts = new Map();
+    const customAsyncStore = {
+      async consume(key, { max }) {
+        const next = (counts.get(key) || 0) + 1;
+        counts.set(key, next);
+        if (next > max) {
+          return { allowed: false, remaining: 0, retryAfterSeconds: 12 };
+        }
+        return { allowed: true, remaining: max - next, retryAfterSeconds: 0 };
+      },
+      async reset(key) {
+        counts.delete(key);
+      }
+    };
+
+    const limiter = createRateLimiter({ windowMs: 60_000, max: 2, store: customAsyncStore });
+    assert.deepEqual(await limiter.check("ip:1.2.3.4"), { remaining: 1 });
+    assert.deepEqual(await limiter.check("ip:1.2.3.4"), { remaining: 0 });
+    await assert.rejects(() => limiter.check("ip:1.2.3.4", "Custom limit"), RateLimitError);
+    await limiter.reset("ip:1.2.3.4");
+    assert.deepEqual(await limiter.check("ip:1.2.3.4"), { remaining: 1 });
+
+    // Default InMemoryRateLimiterStore enforces sliding limits and reset cleanly
+    const memLimiter = createRateLimiter({ windowMs: 60_000, max: 1, store: new InMemoryRateLimiterStore() });
+    await memLimiter.check("k1");
+    await assert.rejects(() => memLimiter.check("k1"), RateLimitError);
+    await memLimiter.reset("k1");
+    await memLimiter.check("k1");
+  });
+
+  test("Batch 3.1: Android production security flags and HTTPS server URL enforcement", () => {
+    const capacitorCfg = JSON.parse(
+      readFileSync(resolve(repoRoot, "mobile/capacitor.config.json"), "utf8")
+    );
+    assert.equal(capacitorCfg.server.androidScheme, "https");
+    assert.equal(capacitorCfg.server.cleartext, false);
+
+    const manifestXml = readFileSync(
+      resolve(repoRoot, "mobile/android/app/src/main/AndroidManifest.xml"),
+      "utf8"
+    );
+    assert.match(manifestXml, /android:allowBackup="false"/);
+    assert.doesNotMatch(manifestXml, /android:allowBackup="true"/);
+
+    // Runtime HTTPS policy checks
+    assert.equal(
+      isHttpsRequiredForConnection({ isNative: true, pageProtocol: "https:", pageHostname: "localhost" }),
+      true
+    );
+    assert.equal(
+      isHttpsRequiredForConnection({ isNative: false, pageProtocol: "https:", pageHostname: "stockwise.example.com" }),
+      true
+    );
+    assert.equal(
+      isHttpsRequiredForConnection({ isNative: false, pageProtocol: "http:", pageHostname: "localhost" }),
+      false
+    );
+
+    // Android native & HTTPS production reject cleartext HTTP URLs
+    assert.throws(
+      () => normalizeServerUrl("http://localhost:3000", { isNative: true, pageProtocol: "https:", pageHostname: "localhost" }),
+      /HTTPS/
+    );
+    assert.throws(
+      () => normalizeServerUrl("http://api.example.com", { isNative: false, pageProtocol: "https:", pageHostname: "app.example.com" }),
+      /HTTPS/
+    );
+    assert.equal(
+      normalizeServerUrl("https://api.digante.example.com/", { isNative: true, pageProtocol: "https:", pageHostname: "localhost" }),
+      "https://api.digante.example.com"
+    );
+
+    // Local HTTP browser dev remains usable without hardcoded URLs
+    assert.equal(
+      normalizeServerUrl("", { isNative: false, pageProtocol: "http:", pageHostname: "localhost" }),
+      ""
+    );
+    assert.equal(
+      normalizeServerUrl("http://localhost:3000/", { isNative: false, pageProtocol: "http:", pageHostname: "localhost" }),
+      "http://localhost:3000"
+    );
+    // Remote non-loopback HTTP still rejected even in local dev
+    assert.throws(
+      () => normalizeServerUrl("http://192.168.1.50:3000", { isNative: false, pageProtocol: "http:", pageHostname: "localhost" }),
+      /HTTPS/
+    );
+
+    // Initial URL resolver clears insecure saved HTTP URL when running on Android or HTTPS web
+    const resolvedNative = resolveInitialServerUrl({
+      savedUrl: "http://localhost:3000",
+      envUrl: "",
+      runtimeContext: { isNative: true, pageProtocol: "https:", pageHostname: "localhost" }
+    });
+    assert.equal(resolvedNative.apiBaseUrl, "");
+    assert.equal(resolvedNative.clearedInvalidSavedUrl, true);
   });
 });
