@@ -37,3 +37,9 @@ export class ConflictError extends AppError {
     super(message, 409, "CONFLICT");
   }
 }
+
+export class CompensationFailedError extends AppError {
+  constructor(message = "Transaction failed and compensating rollback also failed", details = undefined) {
+    super(message, 500, "COMPENSATION_FAILED", details);
+  }
+}

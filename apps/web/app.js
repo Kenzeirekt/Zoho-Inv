@@ -179,13 +179,32 @@ function renderItemThumbnail(item) {
   return `<div class="item-thumb">${defaultEmoji}</div>`;
 }
 
+function createIdempotencyKey() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 async function api(path, options = {}) {
+  const { idempotencyKey, ...fetchOptions } = options;
   const headers = {
     "Content-Type": "application/json",
-    ...(options.headers || {})
+    ...(fetchOptions.headers || {})
   };
   if (state.authToken && !headers.Authorization) {
     headers.Authorization = `Bearer ${state.authToken}`;
+  }
+  if (idempotencyKey && !headers["Idempotency-Key"]) {
+    headers["Idempotency-Key"] = idempotencyKey;
   }
 
   const base = (state.apiBaseUrl || "").trim().replace(/\/+$/, "");
@@ -196,7 +215,7 @@ async function api(path, options = {}) {
   let response;
   try {
     response = await safeFetch(`${getApiRoot()}${path}`, {
-      ...options,
+      ...fetchOptions,
       headers
     });
   } catch (networkErr) {
@@ -227,9 +246,10 @@ async function api(path, options = {}) {
   return payload;
 }
 
-function queueOfflineMutation({ type, method, path, body, label }) {
+function queueOfflineMutation({ type, method, path, body, label, idempotencyKey = null }) {
   state.syncQueue.push({
     id: `Q-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+    idempotencyKey: idempotencyKey || createIdempotencyKey(),
     type,
     method,
     path,
@@ -250,11 +270,18 @@ async function flushSyncQueue() {
   const remaining = [];
 
   for (let i = 0; i < state.syncQueue.length; i += 1) {
-    const entry = state.syncQueue[i];
+    const rawEntry = state.syncQueue[i];
+    const entry = rawEntry.idempotencyKey
+      ? rawEntry
+      : { ...rawEntry, idempotencyKey: createIdempotencyKey() };
+    state.syncQueue[i] = entry;
+    saveSyncQueue();
+
     try {
       await api(entry.path, {
         method: entry.method,
-        body: JSON.stringify(entry.body)
+        body: JSON.stringify(entry.body),
+        idempotencyKey: entry.idempotencyKey
       });
       syncedCount += 1;
     } catch (err) {
@@ -1638,8 +1665,9 @@ function bindEvents() {
     if (!name) return showToast("Enter subcategory name");
 
     const payload = { category: state.intakeCategory, subcategory: name };
+    const idempotencyKey = createIdempotencyKey();
     try {
-      await api("/subcategories", { method: "POST", body: JSON.stringify(payload) });
+      await api("/subcategories", { method: "POST", body: JSON.stringify(payload), idempotencyKey });
       await refreshAppData();
       state.intakeSubcategory = name;
       state.showSubcatCreator = false;
@@ -1652,7 +1680,8 @@ function bindEvents() {
           method: "POST",
           path: "/subcategories",
           body: payload,
-          label: `Subcategory: ${name}`
+          label: `Subcategory: ${name}`,
+          idempotencyKey
         });
         if (!state.subcategories[state.intakeCategory]) state.subcategories[state.intakeCategory] = [];
         if (!state.subcategories[state.intakeCategory].includes(name)) {
@@ -1755,10 +1784,16 @@ function bindEvents() {
     render();
   });
 
-  // Intake Form Submit (with offline sync queue fallback on network outage)
+  // Intake Form Submit (with idempotency key, double-submit guard, and offline sync queue fallback)
   document.querySelector("#intake-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const data = Object.fromEntries(new FormData(e.target));
+    const form = e.target;
+    if (form.dataset.submitting === "true") return;
+    form.dataset.submitting = "true";
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+
+    const data = Object.fromEntries(new FormData(form));
     const payload = {
       description: data.description,
       category: data.category || state.intakeCategory,
@@ -1771,9 +1806,14 @@ function bindEvents() {
       image: state.intakeImage || null,
       notes: data.notes ? data.notes.trim() : null
     };
+    const idempotencyKey = createIdempotencyKey();
 
     try {
-      const created = await api("/items", { method: "POST", body: JSON.stringify(payload) });
+      const created = await api("/items", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        idempotencyKey
+      });
       state.items.unshift(created);
       writeJsonStorage(STORAGE_KEYS.cachedItems, state.items);
       state.intakeImage = null;
@@ -1788,7 +1828,8 @@ function bindEvents() {
           method: "POST",
           path: "/items",
           body: payload,
-          label: `Intake: ${payload.description}`
+          label: `Intake: ${payload.description}`,
+          idempotencyKey
         });
         state.intakeImage = null;
         state.intakeDraft = getDefaultDraft(state.intakeCategory);
@@ -1798,6 +1839,9 @@ function bindEvents() {
         return;
       }
       showError(err);
+    } finally {
+      form.dataset.submitting = "false";
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
@@ -1870,6 +1914,12 @@ function bindEvents() {
     document.querySelector("#reconcile-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (!state.selectedItem || !state.reconcileDraft) return;
+      const form = e.target;
+      if (form.dataset.submitting === "true") return;
+      form.dataset.submitting = "true";
+      const submitBtn = form.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
+
       const d = state.reconcileDraft;
       const { total } = computeReconcileTotals();
 
@@ -1898,9 +1948,14 @@ function bindEvents() {
 
       const method = d.hasExistingInvoice ? "PUT" : "POST";
       const path = `/items/${encodeURIComponent(state.selectedItem.id)}/reconciliation`;
+      const idempotencyKey = createIdempotencyKey();
 
       try {
-        const res = await api(path, { method, body: JSON.stringify(payload) });
+        const res = await api(path, {
+          method,
+          body: JSON.stringify(payload),
+          idempotencyKey
+        });
         await refreshAppData();
         state.selectedDetail = null;
         state.reconcileDraft = null;
@@ -1914,7 +1969,8 @@ function bindEvents() {
             method,
             path,
             body: payload,
-            label: `Reconcile ${state.selectedItem.description} (${payload.invoiceNumber})`
+            label: `Reconcile ${state.selectedItem.description} (${payload.invoiceNumber})`,
+            idempotencyKey
           });
           state.page = "account";
           render();
@@ -1922,18 +1978,32 @@ function bindEvents() {
           return;
         }
         showError(err);
+      } finally {
+        form.dataset.submitting = "false";
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
 
     document.querySelector("#stock-adjust-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (!state.selectedItem) return;
+      const form = e.target;
+      if (form.dataset.submitting === "true") return;
+      form.dataset.submitting = "true";
+      const submitBtn = form.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
+
       const delta = Number(document.querySelector("#adj-delta").value);
       const reason = document.querySelector("#adj-reason").value.trim();
       const path = `/items/${encodeURIComponent(state.selectedItem.id)}/adjustments`;
+      const idempotencyKey = createIdempotencyKey();
 
       try {
-        await api(path, { method: "POST", body: JSON.stringify({ quantityDelta: delta, reason }) });
+        await api(path, {
+          method: "POST",
+          body: JSON.stringify({ quantityDelta: delta, reason }),
+          idempotencyKey
+        });
         await refreshAppData();
         await openReconciliationForItem(state.selectedItem.id);
         showToast("Stock adjustment recorded");
@@ -1944,13 +2014,17 @@ function bindEvents() {
             method: "POST",
             path,
             body: { quantityDelta: delta, reason },
-            label: `Stock adjustment (${delta})`
+            label: `Stock adjustment (${delta})`,
+            idempotencyKey
           });
           render();
           showToast("Offline: adjustment queued for sync");
           return;
         }
         showError(err);
+      } finally {
+        form.dataset.submitting = "false";
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
   }

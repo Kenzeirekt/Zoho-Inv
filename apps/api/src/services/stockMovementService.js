@@ -1,5 +1,6 @@
-import { round2 } from "../database.js";
+import { randomUUID } from "node:crypto";
 import { NotFoundError, ValidationError } from "../errors.js";
+import { round2 } from "../utils/math.js";
 
 export const MOVEMENT_TYPES = Object.freeze({
   STOCK_IN: "STOCK_IN",
@@ -38,7 +39,7 @@ const REVERSE_MOVEMENT_TYPE_MAP = Object.freeze({
 });
 
 export function createStockMovementService(repos) {
-  function recordMovement({
+  async function recordMovement({
     inventoryItemId,
     movementType,
     quantity,
@@ -68,8 +69,8 @@ export function createStockMovementService(repos) {
       throw new ValidationError("createdBy is required for stock movements");
     }
 
-    return repos.transactionManager.runInTransaction(() => {
-      const item = repos.inventory.findById(inventoryItemId);
+    return repos.transactionManager.runInTransaction(async () => {
+      const item = await repos.inventory.findById(inventoryItemId);
       if (!item) {
         throw new NotFoundError("Inventory item not found");
       }
@@ -90,7 +91,7 @@ export function createStockMovementService(repos) {
         ? (destinationLocation || item.location)
         : (destinationLocation || null);
 
-      const movement = repos.stockMovements.create({
+      const movement = await repos.stockMovements.create({
         inventoryItemId: item.id,
         movementType,
         quantity: numericQty,
@@ -104,16 +105,18 @@ export function createStockMovementService(repos) {
         createdBy
       });
 
-      const updatedItem = repos.inventory.setQuantityAndStatus(item.id, {
+      const updatedItem = await repos.inventory.setQuantityAndStatus(item.id, {
         quantity: quantityAfter,
-        status: nextStatus
+        status: nextStatus,
+        expectedQuantity: quantityBefore,
+        expectedVersion: item.version
       });
 
       return { item: updatedItem, movement };
     });
   }
 
-  function adjustStock({
+  async function adjustStock({
     inventoryItemId,
     quantityDelta = undefined,
     newQuantity = undefined,
@@ -125,8 +128,8 @@ export function createStockMovementService(repos) {
     referenceId = null,
     createdBy
   }) {
-    return repos.transactionManager.runInTransaction(() => {
-      const item = repos.inventory.findById(inventoryItemId);
+    return repos.transactionManager.runInTransaction(async () => {
+      const item = await repos.inventory.findById(inventoryItemId);
       if (!item) {
         throw new NotFoundError("Inventory item not found");
       }
@@ -171,9 +174,133 @@ export function createStockMovementService(repos) {
     });
   }
 
-  function reverseMovement(movementId, { reason = null, createdBy } = {}) {
-    return repos.transactionManager.runInTransaction(() => {
-      const original = repos.stockMovements.findById(movementId);
+  async function transferStock({
+    sourceItemId,
+    destinationLocation = null,
+    destinationItemId = null,
+    quantity,
+    reason,
+    referenceId = null,
+    createdBy
+  }) {
+    const numericQty = round2(quantity);
+    if (!Number.isFinite(numericQty) || numericQty <= 0) {
+      throw new ValidationError("Transfer quantity must be greater than zero");
+    }
+
+    const cleanReason = String(reason || "").trim();
+    if (cleanReason.length < 2) {
+      throw new ValidationError("Transfer reason must be at least 2 characters");
+    }
+
+    if (!createdBy) {
+      throw new ValidationError("createdBy is required for stock transfers");
+    }
+
+    return repos.transactionManager.runInTransaction(async () => {
+      const sourceItem = await repos.inventory.findById(sourceItemId);
+      if (!sourceItem) {
+        throw new NotFoundError("Source inventory item not found");
+      }
+
+      let destItem = null;
+      if (destinationItemId) {
+        if (destinationItemId === sourceItem.id) {
+          throw new ValidationError("Destination item must be different from source item");
+        }
+        destItem = await repos.inventory.findById(destinationItemId);
+        if (!destItem) {
+          throw new NotFoundError(`Destination inventory item not found: ${destinationItemId}`);
+        }
+        if (destItem.category !== sourceItem.category) {
+          throw new ValidationError("Stock transfer destination item must belong to the same category");
+        }
+        if (destItem.unit !== sourceItem.unit) {
+          throw new ValidationError(`Stock transfer unit mismatch (${sourceItem.unit} vs ${destItem.unit})`);
+        }
+      }
+
+      const resolvedDestLocation = String(destinationLocation || destItem?.location || "").trim();
+      if (!resolvedDestLocation) {
+        throw new ValidationError("destinationLocation is required for stock transfer");
+      }
+
+      if (!destItem && resolvedDestLocation.toLowerCase() === String(sourceItem.location || "").trim().toLowerCase()) {
+        throw new ValidationError("Destination location must differ from source location");
+      }
+
+      if (!destItem) {
+        const candidates = await repos.inventory.search({ category: sourceItem.category });
+        destItem =
+          candidates.find(
+            (c) =>
+              c.id !== sourceItem.id &&
+              String(c.location || "").trim().toLowerCase() === resolvedDestLocation.toLowerCase() &&
+              String(c.description || "").trim().toLowerCase() === String(sourceItem.description || "").trim().toLowerCase() &&
+              c.subcategory === sourceItem.subcategory &&
+              c.unit === sourceItem.unit &&
+              (c.packDimension || null) === (sourceItem.packDimension || null)
+          ) || null;
+      }
+
+      if (!destItem) {
+        const destId = `ITM-${randomUUID().slice(0, 8).toUpperCase()}`;
+        destItem = await repos.inventory.create({
+          id: destId,
+          description: sourceItem.description,
+          category: sourceItem.category,
+          subcategory: sourceItem.subcategory,
+          quantity: 0,
+          unit: sourceItem.unit,
+          location: resolvedDestLocation,
+          packDimension: sourceItem.packDimension || null,
+          status: sourceItem.status,
+          image: sourceItem.image || null,
+          notes: sourceItem.notes || null,
+          enteredAt: new Date().toISOString().slice(0, 10),
+          createdBy
+        });
+      }
+
+      const transferId = referenceId || `TRF-${randomUUID().slice(0, 8).toUpperCase()}`;
+
+      const outbound = await recordMovement({
+        inventoryItemId: sourceItem.id,
+        movementType: MOVEMENT_TYPES.TRANSFER_OUT,
+        quantity: numericQty,
+        sourceLocation: sourceItem.location,
+        destinationLocation: resolvedDestLocation,
+        reason: cleanReason,
+        referenceType: "STOCK_TRANSFER",
+        referenceId: transferId,
+        createdBy
+      });
+
+      const inbound = await recordMovement({
+        inventoryItemId: destItem.id,
+        movementType: MOVEMENT_TYPES.TRANSFER_IN,
+        quantity: numericQty,
+        sourceLocation: sourceItem.location,
+        destinationLocation: resolvedDestLocation,
+        reason: cleanReason,
+        referenceType: "STOCK_TRANSFER",
+        referenceId: transferId,
+        createdBy
+      });
+
+      return {
+        transferId,
+        sourceItem: outbound.item,
+        destinationItem: inbound.item,
+        outboundMovement: outbound.movement,
+        inboundMovement: inbound.movement
+      };
+    });
+  }
+
+  async function reverseMovement(movementId, { reason = null, createdBy } = {}) {
+    return repos.transactionManager.runInTransaction(async () => {
+      const original = await repos.stockMovements.findById(movementId);
       if (!original) {
         throw new NotFoundError("Stock movement not found");
       }
@@ -197,17 +324,18 @@ export function createStockMovementService(repos) {
     });
   }
 
-  function getMovementById(movementId) {
+  async function getMovementById(movementId) {
     return repos.stockMovements.findById(movementId);
   }
 
-  function listMovements(inventoryItemId) {
+  async function listMovements(inventoryItemId) {
     return repos.stockMovements.listByItemId(inventoryItemId);
   }
 
   return {
     recordMovement,
     adjustStock,
+    transferStock,
     reverseMovement,
     getMovementById,
     listMovements

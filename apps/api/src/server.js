@@ -13,25 +13,34 @@ import {
   revokeSession,
   sanitizeUser
 } from "./auth.js";
-import { hashPassword, verifyPassword } from "./database.js";
 import { AppError, ConflictError, ForbiddenError, NotFoundError, ValidationError } from "./errors.js";
-import { repositories } from "./repositories/index.js";
+import {
+  getRequestCatalystApp,
+  repositories,
+  runWithRequestContext
+} from "./repositories/index.js";
 import { createInventoryService } from "./services/inventoryService.js";
 import { createPurchasingService } from "./services/purchasingService.js";
 import { MOVEMENT_TYPES, createStockMovementService } from "./services/stockMovementService.js";
 import { createSupplierService } from "./services/supplierService.js";
+import { createMediaStorage } from "./storage/mediaStorage.js";
+import { hashPassword, verifyPassword } from "./utils/crypto.js";
+import { runIdempotent } from "./utils/idempotency.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const webDistPath = resolve(__dirname, "../../web/dist");
 const webSrcPath = resolve(__dirname, "../../web");
 
+const mediaStorage = createMediaStorage({
+  getCatalystApp: getRequestCatalystApp
+});
 const stockMovementService = createStockMovementService(repositories);
 const supplierService = createSupplierService(repositories);
-const inventoryService = createInventoryService(repositories, stockMovementService);
+const inventoryService = createInventoryService(repositories, stockMovementService, mediaStorage);
 const purchasingService = createPurchasingService(repositories, supplierService, stockMovementService);
 
 const app = express();
-const port = Number(process.env.PORT || 3000);
+const port = Number(process.env.X_ZOHO_CATALYST_LISTEN_PORT || process.env.PORT || 3000);
 const host = "0.0.0.0";
 
 app.set("trust proxy", 1);
@@ -47,6 +56,7 @@ function isOriginAllowed(origin) {
   if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return true;
   if (/^capacitor:\/\/localhost$/i.test(origin)) return true;
   if (/^https:\/\/[a-z0-9.-]+\.run\.app$/i.test(origin)) return true;
+  if (/^https:\/\/[a-z0-9.-]+\.(zoho\.com|catalystappsail\.com|onslate\.in)$/i.test(origin)) return true;
   return false;
 }
 
@@ -57,10 +67,15 @@ app.use(
       return callback(null, false);
     },
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"]
+    allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key"]
   })
 );
 app.use(express.json({ limit: "15mb" }));
+
+// Bind per-request AsyncLocalStorage context so Catalyst AppSail SDK can access incoming req headers
+app.use((req, _res, next) => {
+  runWithRequestContext(req, next);
+});
 
 let cachedAiKey = null;
 let cachedAiClient = null;
@@ -117,7 +132,11 @@ const isSafeImageValue = (value) => {
   if (!value) return true;
   if (typeof value !== "string") return false;
   if (value.length > 7_000_000) return false;
-  return /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(value) || /^https:\/\//i.test(value);
+  return (
+    /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(value) ||
+    /^https:\/\//i.test(value) ||
+    /^stratus:\/\//i.test(value)
+  );
 };
 
 const itemSchema = z.object({
@@ -132,7 +151,7 @@ const itemSchema = z.object({
   enteredAt: z.string().date(),
   createdBy: z.string().trim().min(1).max(100).optional(),
   image: z.string().optional().nullable().refine(isSafeImageValue, {
-    message: "Image must be a valid base64 image data URL (max 5MB) or HTTPS URL"
+    message: "Image must be a valid base64 image data URL (max 5MB), Stratus key, or HTTPS URL"
   }),
   notes: z.string().trim().max(1000).optional().nullable()
 });
@@ -146,7 +165,7 @@ const itemMetadataUpdateSchema = z.object({
   packDimension: z.string().trim().max(120).optional().nullable(),
   pack: z.string().trim().max(120).optional().nullable(),
   image: z.string().optional().nullable().refine(isSafeImageValue, {
-    message: "Image must be a valid base64 image data URL (max 5MB) or HTTPS URL"
+    message: "Image must be a valid base64 image data URL (max 5MB), Stratus key, or HTTPS URL"
   }),
   notes: z.string().trim().max(1000).optional().nullable()
 });
@@ -162,9 +181,11 @@ const adjustmentSchema = z.object({
   newQuantity: z.number().finite().nonnegative().optional(),
   sourceLocation: z.string().trim().max(100).optional().nullable(),
   destinationLocation: z.string().trim().max(100).optional().nullable(),
+  destinationItemId: z.string().trim().min(1).max(80).optional().nullable(),
   reason: z.string().trim().min(2).max(200),
   referenceType: z.string().trim().max(60).optional().nullable(),
-  referenceId: z.string().trim().max(100).optional().nullable()
+  referenceId: z.string().trim().max(100).optional().nullable(),
+  idempotencyKey: z.string().trim().max(128).optional()
 }).refine(
   (val) =>
     (val.movementType !== undefined && val.quantity !== undefined) ||
@@ -175,8 +196,20 @@ const adjustmentSchema = z.object({
   }
 );
 
+const transferSchema = z.object({
+  destinationLocation: z.string().trim().min(1).max(100).optional().nullable(),
+  destinationItemId: z.string().trim().min(1).max(80).optional().nullable(),
+  quantity: z.number().finite().positive(),
+  reason: z.string().trim().min(2).max(200),
+  referenceId: z.string().trim().max(100).optional().nullable(),
+  idempotencyKey: z.string().trim().max(128).optional()
+}).refine((val) => Boolean(val.destinationLocation || val.destinationItemId), {
+  message: "Either destinationLocation or destinationItemId is required"
+});
+
 const reverseMovementSchema = z.object({
-  reason: z.string().trim().min(2).max(200).optional()
+  reason: z.string().trim().min(2).max(200).optional(),
+  idempotencyKey: z.string().trim().max(128).optional()
 });
 
 const optionalEmailSchema = z
@@ -286,16 +319,20 @@ const imagePayloadSchema = z.object({
 });
 
 // Health & Status (Public)
-app.get("/health", (_req, res) => {
+app.get("/health", async (_req, res) => {
   try {
-    repositories.health.ping();
-    res.json({ ok: true, database: "sqlite" });
+    const status = await repositories.health.ping();
+    res.json({ ok: true, database: status.adapter || process.env.REPOSITORY_ADAPTER || "sqlite" });
   } catch (err) {
-    res.status(500).json({ ok: false, error: err.message || "Database unavailable" });
+    res.status(err instanceof AppError ? err.statusCode : 500).json({
+      ok: false,
+      error: err.message || "Database unavailable"
+    });
   }
 });
 
 app.get("/api/mobile-status", (_req, res) => {
+  const activeAdapter = process.env.REPOSITORY_ADAPTER || "sqlite";
   res.json({
     appId: "com.stockwise.inventory",
     appName: "Stockwise",
@@ -304,7 +341,8 @@ app.get("/api/mobile-status", (_req, res) => {
     webDir: "../apps/web/dist",
     webDistReady: existsSync(webDistPath),
     aiConfigured: Boolean((process.env.GEMINI_API_KEY || "").trim()),
-    databaseEngine: "SQLite",
+    databaseEngine: activeAdapter === "sqlite" ? "SQLite" : "CatalystDataStore",
+    mediaStorageAdapter: mediaStorage.adapter,
     authMode: "BearerSession",
     status: "healthy",
     timestamp: new Date().toISOString()
@@ -312,9 +350,9 @@ app.get("/api/mobile-status", (_req, res) => {
 });
 
 // Authentication & User Routes
-app.get("/api/auth/status", (_req, res, next) => {
+app.get("/api/auth/status", async (_req, res, next) => {
   try {
-    const count = repositories.users.count();
+    const count = await repositories.users.count();
     res.json({
       setupRequired: count === 0,
       hasUsers: count > 0
@@ -324,7 +362,7 @@ app.get("/api/auth/status", (_req, res, next) => {
   }
 });
 
-app.post("/api/auth/setup", (req, res, next) => {
+app.post("/api/auth/setup", async (req, res, next) => {
   try {
     const setupSchema = z.object({
       username: z.string().trim().min(3).max(40).regex(/^[a-zA-Z0-9._-]+$/),
@@ -339,8 +377,8 @@ app.post("/api/auth/setup", (req, res, next) => {
     }
 
     const data = parsed.data;
-    const userRow = repositories.transactionManager.runInTransaction(() => {
-      const count = repositories.users.count();
+    const userRow = await repositories.transactionManager.runInTransaction(async () => {
+      const count = await repositories.users.count();
       if (count > 0) {
         throw new ConflictError("Initial manager account already exists. Please sign in.");
       }
@@ -356,7 +394,7 @@ app.post("/api/auth/setup", (req, res, next) => {
       });
     });
 
-    const session = createSession(userRow.id);
+    const session = await createSession(userRow.id);
     res.status(201).json({
       token: session.token,
       expiresAt: session.expiresAt,
@@ -367,7 +405,7 @@ app.post("/api/auth/setup", (req, res, next) => {
   }
 });
 
-app.post("/api/auth/login", (req, res, next) => {
+app.post("/api/auth/login", async (req, res, next) => {
   try {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -380,7 +418,7 @@ app.post("/api/auth/login", (req, res, next) => {
       return res.status(400).json({ error: "Username or email is required" });
     }
 
-    const userRow = repositories.users.findByIdentifier(loginId);
+    const userRow = await repositories.users.findByIdentifier(loginId);
 
     if (!userRow || !verifyPassword(password, userRow.password_hash)) {
       return res.status(401).json({ error: "Invalid username/email or password" });
@@ -390,7 +428,7 @@ app.post("/api/auth/login", (req, res, next) => {
       return res.status(403).json({ error: "Account is deactivated" });
     }
 
-    const session = createSession(userRow.id);
+    const session = await createSession(userRow.id);
     res.json({
       token: session.token,
       expiresAt: session.expiresAt,
@@ -401,9 +439,9 @@ app.post("/api/auth/login", (req, res, next) => {
   }
 });
 
-app.post("/api/auth/logout", requireAuth, (req, res, next) => {
+app.post("/api/auth/logout", requireAuth, async (req, res, next) => {
   try {
-    revokeSession(req.sessionTokenHash);
+    await revokeSession(req.sessionTokenHash);
     res.json({ ok: true });
   } catch (err) {
     next(err);
@@ -417,16 +455,16 @@ app.get("/api/auth/me", requireAuth, (req, res) => {
   });
 });
 
-app.get("/api/users", requireAuth, requireRole("manager"), (_req, res, next) => {
+app.get("/api/users", requireAuth, requireRole("manager"), async (_req, res, next) => {
   try {
-    const rows = repositories.users.listAll();
+    const rows = await repositories.users.listAll();
     res.json(rows.map(sanitizeUser));
   } catch (err) {
     next(err);
   }
 });
 
-app.post("/api/users", requireAuth, requireRole("manager"), (req, res, next) => {
+app.post("/api/users", requireAuth, requireRole("manager"), async (req, res, next) => {
   try {
     const parsed = createUserSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -439,14 +477,14 @@ app.post("/api/users", requireAuth, requireRole("manager"), (req, res, next) => 
       if (!data.assignedCategory) {
         throw new ValidationError("assignedCategory is required for category_user accounts");
       }
-      if (!repositories.categories.exists(data.assignedCategory)) {
+      if (!(await repositories.categories.exists(data.assignedCategory))) {
         throw new ValidationError(`Unknown category: ${data.assignedCategory}`);
       }
       assignedCategory = data.assignedCategory;
     }
 
     const id = `usr_${cryptoRandomToken8()}`;
-    const created = repositories.users.create({
+    const created = await repositories.users.create({
       id,
       username: data.username,
       email: data.email,
@@ -467,15 +505,15 @@ function cryptoRandomToken8() {
 }
 
 // Manager Subcategories API
-app.get("/api/subcategories", requireAuth, (_req, res, next) => {
+app.get("/api/subcategories", requireAuth, async (_req, res, next) => {
   try {
-    res.json(repositories.categories.listSubcategoriesMap());
+    res.json(await repositories.categories.listSubcategoriesMap());
   } catch (err) {
     next(err);
   }
 });
 
-app.post("/api/subcategories", requireAuth, requireRole("manager"), (req, res, next) => {
+app.post("/api/subcategories", requireAuth, requireRole("manager"), async (req, res, next) => {
   try {
     const parsed = subcategorySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -483,7 +521,7 @@ app.post("/api/subcategories", requireAuth, requireRole("manager"), (req, res, n
     }
 
     const { category, subcategory } = parsed.data;
-    const result = repositories.categories.addSubcategory(category, subcategory);
+    const result = await repositories.categories.addSubcategory(category, subcategory);
     res.status(result.alreadyExists ? 200 : 201).json(result);
   } catch (err) {
     next(err);
@@ -491,44 +529,44 @@ app.post("/api/subcategories", requireAuth, requireRole("manager"), (req, res, n
 });
 
 // Suppliers API
-app.get("/api/suppliers", requireAuth, (req, res, next) => {
+app.get("/api/suppliers", requireAuth, async (req, res, next) => {
   try {
     const search = String(req.query.search || "");
     const activeOnly = req.query.activeOnly === "true" || req.query.active === "true";
-    res.json(supplierService.listSuppliers({ search, activeOnly }));
+    res.json(await supplierService.listSuppliers({ search, activeOnly }));
   } catch (err) {
     next(err);
   }
 });
 
-app.get("/api/suppliers/:id", requireAuth, (req, res, next) => {
+app.get("/api/suppliers/:id", requireAuth, async (req, res, next) => {
   try {
-    res.json(supplierService.getSupplierById(req.params.id));
+    res.json(await supplierService.getSupplierById(req.params.id));
   } catch (err) {
     next(err);
   }
 });
 
-app.post("/api/suppliers", requireAuth, (req, res, next) => {
+app.post("/api/suppliers", requireAuth, async (req, res, next) => {
   try {
     const parsed = supplierCreateSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid supplier payload", details: parsed.error.flatten() });
     }
-    const created = supplierService.createSupplier(parsed.data);
+    const created = await supplierService.createSupplier(parsed.data);
     res.status(201).json(created);
   } catch (err) {
     next(err);
   }
 });
 
-function handleSupplierUpdate(req, res, next) {
+async function handleSupplierUpdate(req, res, next) {
   try {
     const parsed = supplierUpdateSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid supplier update payload", details: parsed.error.flatten() });
     }
-    const updated = supplierService.updateSupplier(req.params.id, parsed.data);
+    const updated = await supplierService.updateSupplier(req.params.id, parsed.data);
     res.json(updated);
   } catch (err) {
     next(err);
@@ -539,45 +577,50 @@ app.put("/api/suppliers/:id", requireAuth, handleSupplierUpdate);
 app.patch("/api/suppliers/:id", requireAuth, handleSupplierUpdate);
 
 // Multi-line Purchase Invoices & Payments API
-app.get("/api/invoices", requireAuth, (req, res, next) => {
+app.get("/api/invoices", requireAuth, async (req, res, next) => {
   try {
     const supplierId = req.query.supplierId ? String(req.query.supplierId) : null;
     const status = req.query.status ? String(req.query.status) : null;
     const search = String(req.query.search || "");
-    res.json(purchasingService.listInvoices({ supplierId, status, search }, req.user));
+    res.json(await purchasingService.listInvoices({ supplierId, status, search }, req.user));
   } catch (err) {
     next(err);
   }
 });
 
-app.get("/api/invoices/:id", requireAuth, (req, res, next) => {
+app.get("/api/invoices/:id", requireAuth, async (req, res, next) => {
   try {
-    res.json(purchasingService.getInvoiceDetail(req.params.id, req.user));
+    res.json(await purchasingService.getInvoiceDetail(req.params.id, req.user));
   } catch (err) {
     next(err);
   }
 });
 
-app.post("/api/invoices", requireAuth, (req, res, next) => {
+app.post("/api/invoices", requireAuth, async (req, res, next) => {
   try {
     const parsed = createInvoiceSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid purchase invoice payload", details: parsed.error.flatten() });
     }
-    const result = purchasingService.createInvoice(parsed.data, req.user);
-    res.status(201).json(result);
+    await runIdempotent({
+      req,
+      res,
+      repositories,
+      statusCode: 201,
+      action: () => purchasingService.createInvoice(parsed.data, req.user)
+    });
   } catch (err) {
     next(err);
   }
 });
 
-function handleUpdateInvoice(req, res, next) {
+async function handleUpdateInvoice(req, res, next) {
   try {
     const parsed = updateInvoiceSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid purchase invoice update payload", details: parsed.error.flatten() });
     }
-    const result = purchasingService.updateInvoice(req.params.id, parsed.data, req.user);
+    const result = await purchasingService.updateInvoice(req.params.id, parsed.data, req.user);
     res.json(result);
   } catch (err) {
     next(err);
@@ -587,14 +630,19 @@ function handleUpdateInvoice(req, res, next) {
 app.put("/api/invoices/:id", requireAuth, handleUpdateInvoice);
 app.patch("/api/invoices/:id", requireAuth, handleUpdateInvoice);
 
-app.post("/api/invoices/:id/payments", requireAuth, (req, res, next) => {
+app.post("/api/invoices/:id/payments", requireAuth, async (req, res, next) => {
   try {
     const parsed = paymentEntrySchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid payment payload", details: parsed.error.flatten() });
     }
-    const result = purchasingService.addPaymentToInvoice(req.params.id, parsed.data, req.user);
-    res.status(201).json(result);
+    await runIdempotent({
+      req,
+      res,
+      repositories,
+      statusCode: 201,
+      action: () => purchasingService.addPaymentToInvoice(req.params.id, parsed.data, req.user)
+    });
   } catch (err) {
     next(err);
   }
@@ -670,7 +718,7 @@ app.post("/api/ai/analyze-voice", requireAuth, async (req, res) => {
     const { audioData, mimeType } = parsed.data;
     const cleanBase64 = audioData.includes(",") ? audioData.split(",")[1] : audioData;
     const cleanMime = (mimeType || "audio/webm").split(";")[0];
-    const subMap = repositories.categories.listSubcategoriesMap();
+    const subMap = await repositories.categories.listSubcategoriesMap();
 
     const response = await ai.models.generateContent({
       model: "gemini-4-hydrogen",
@@ -751,7 +799,7 @@ app.post("/api/ai/analyze-image", requireAuth, async (req, res) => {
     const { imageData, mimeType } = parsed.data;
     const cleanBase64 = imageData.includes(",") ? imageData.split(",")[1] : imageData;
     const cleanMime = (mimeType || "image/jpeg").split(";")[0];
-    const subMap = repositories.categories.listSubcategoriesMap();
+    const subMap = await repositories.categories.listSubcategoriesMap();
 
     const response = await ai.models.generateContent({
       model: "gemini-4-hydrogen",
@@ -814,9 +862,9 @@ Preserve native Unicode script if present on the label (Bengali, Hindi, English)
 });
 
 // Inventory Routes
-app.get("/api/items", requireAuth, (req, res, next) => {
+app.get("/api/items", requireAuth, async (req, res, next) => {
   try {
-    const items = inventoryService.listItems(
+    const items = await inventoryService.listItems(
       {
         search: String(req.query.search || ""),
         status: req.query.status ? String(req.query.status) : null,
@@ -830,29 +878,34 @@ app.get("/api/items", requireAuth, (req, res, next) => {
   }
 });
 
-app.get("/api/items/:id", requireAuth, (req, res, next) => {
+app.get("/api/items/:id", requireAuth, async (req, res, next) => {
   try {
-    res.json(inventoryService.getItemDetail(req.params.id, req.user));
+    res.json(await inventoryService.getItemDetail(req.params.id, req.user));
   } catch (err) {
     next(err);
   }
 });
 
-app.post("/api/items", requireAuth, (req, res, next) => {
+app.post("/api/items", requireAuth, async (req, res, next) => {
   try {
     const parsed = itemSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid item", details: parsed.error.flatten() });
     }
 
-    const created = inventoryService.createItem(parsed.data, req.user);
-    res.status(201).json(created);
+    await runIdempotent({
+      req,
+      res,
+      repositories,
+      statusCode: 201,
+      action: () => inventoryService.createItem(parsed.data, req.user)
+    });
   } catch (err) {
     next(err);
   }
 });
 
-app.patch("/api/items/:id", requireAuth, (req, res, next) => {
+app.patch("/api/items/:id", requireAuth, async (req, res, next) => {
   try {
     if (req.body && req.body.quantity !== undefined) {
       throw new ValidationError(
@@ -865,49 +918,73 @@ app.patch("/api/items/:id", requireAuth, (req, res, next) => {
       return res.status(400).json({ error: "Invalid item update", details: parsed.error.flatten() });
     }
 
-    const updated = inventoryService.updateItemMetadata(req.params.id, parsed.data, req.user);
+    const updated = await inventoryService.updateItemMetadata(req.params.id, parsed.data, req.user);
     res.json(updated);
   } catch (err) {
     next(err);
   }
 });
 
-app.get("/api/items/:id/movements", requireAuth, (req, res, next) => {
+app.get("/api/items/:id/movements", requireAuth, async (req, res, next) => {
   try {
-    const detail = inventoryService.getItemDetail(req.params.id, req.user);
+    const detail = await inventoryService.getItemDetail(req.params.id, req.user);
     res.json(detail.movements);
   } catch (err) {
     next(err);
   }
 });
 
-app.post("/api/items/:id/adjustments", requireAuth, (req, res, next) => {
+app.post("/api/items/:id/adjustments", requireAuth, async (req, res, next) => {
   try {
     const parsed = adjustmentSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid stock adjustment", details: parsed.error.flatten() });
     }
 
-    const result = inventoryService.adjustItemStock(req.params.id, parsed.data, req.user);
-    res.status(201).json(result);
+    await runIdempotent({
+      req,
+      res,
+      repositories,
+      statusCode: 201,
+      action: () => inventoryService.adjustItemStock(req.params.id, parsed.data, req.user)
+    });
   } catch (err) {
     next(err);
   }
 });
 
-app.post("/api/movements/:id/reverse", requireAuth, (req, res, next) => {
+app.post("/api/items/:id/transfer", requireAuth, async (req, res, next) => {
+  try {
+    const parsed = transferSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid stock transfer", details: parsed.error.flatten() });
+    }
+
+    await runIdempotent({
+      req,
+      res,
+      repositories,
+      statusCode: 201,
+      action: () => inventoryService.transferItemStock(req.params.id, parsed.data, req.user)
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post("/api/movements/:id/reverse", requireAuth, async (req, res, next) => {
   try {
     const parsed = reverseMovementSchema.safeParse(req.body || {});
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid movement reversal payload", details: parsed.error.flatten() });
     }
 
-    const original = stockMovementService.getMovementById(req.params.id);
+    const original = await stockMovementService.getMovementById(req.params.id);
     if (!original) {
       throw new NotFoundError("Stock movement not found");
     }
 
-    const item = repositories.inventory.findById(original.inventoryItemId);
+    const item = await repositories.inventory.findById(original.inventoryItemId);
     if (!item) {
       throw new NotFoundError("Inventory item not found");
     }
@@ -915,44 +992,62 @@ app.post("/api/movements/:id/reverse", requireAuth, (req, res, next) => {
       throw new ForbiddenError("Access denied for this item's category");
     }
 
-    const result = stockMovementService.reverseMovement(req.params.id, {
-      reason: parsed.data.reason,
-      createdBy: req.user.id
+    await runIdempotent({
+      req,
+      res,
+      repositories,
+      statusCode: 201,
+      action: () =>
+        stockMovementService.reverseMovement(req.params.id, {
+          reason: parsed.data.reason,
+          createdBy: req.user.id
+        })
     });
-    res.status(201).json(result);
   } catch (err) {
     next(err);
   }
 });
 
 // Single-Item Reconciliation Compatibility Routes
-app.post("/api/items/:id/reconciliation", requireAuth, (req, res, next) => {
+app.post("/api/items/:id/reconciliation", requireAuth, async (req, res, next) => {
   try {
     const parsed = reconciliationSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid reconciliation", details: parsed.error.flatten() });
     }
 
-    const result = purchasingService.reconcileSingleItem(req.params.id, parsed.data, req.user, {
-      isUpdate: false
+    await runIdempotent({
+      req,
+      res,
+      repositories,
+      statusCode: 201,
+      action: () =>
+        purchasingService.reconcileSingleItem(req.params.id, parsed.data, req.user, {
+          isUpdate: false
+        })
     });
-    res.status(201).json(result);
   } catch (err) {
     next(err);
   }
 });
 
-function handleUpdateReconciliation(req, res, next) {
+async function handleUpdateReconciliation(req, res, next) {
   try {
     const parsed = reconciliationSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: "Invalid reconciliation", details: parsed.error.flatten() });
     }
 
-    const result = purchasingService.reconcileSingleItem(req.params.id, parsed.data, req.user, {
-      isUpdate: true
+    await runIdempotent({
+      req,
+      res,
+      repositories,
+      statusCode: 200,
+      action: () =>
+        purchasingService.reconcileSingleItem(req.params.id, parsed.data, req.user, {
+          isUpdate: true
+        })
     });
-    res.json(result);
   } catch (err) {
     next(err);
   }

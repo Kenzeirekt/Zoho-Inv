@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { hashSessionToken } from "./database.js";
 import { repositories } from "./repositories/index.js";
+import { hashSessionToken } from "./utils/crypto.js";
 
 const SESSION_TTL_HOURS = Math.max(1, Number(process.env.SESSION_TTL_HOURS || 168));
 
@@ -18,23 +18,23 @@ export function sanitizeUser(row) {
   };
 }
 
-export function purgeExpiredSessions() {
-  repositories.users.purgeExpiredSessions(new Date().toISOString());
+export async function purgeExpiredSessions() {
+  await repositories.users.purgeExpiredSessions(new Date().toISOString());
 }
 
-export function createSession(userId) {
-  purgeExpiredSessions();
+export async function createSession(userId) {
+  await purgeExpiredSessions();
   const token = randomBytes(32).toString("hex");
   const tokenHash = hashSessionToken(token);
   const expiresAt = new Date(Date.now() + SESSION_TTL_HOURS * 60 * 60 * 1000).toISOString();
 
-  repositories.users.createSession({ tokenHash, userId, expiresAt });
+  await repositories.users.createSession({ tokenHash, userId, expiresAt });
 
   return { token, expiresAt };
 }
 
-export function revokeSession(tokenHash) {
-  repositories.users.deleteSession(tokenHash);
+export async function revokeSession(tokenHash) {
+  await repositories.users.deleteSession(tokenHash);
 }
 
 export function extractBearerToken(req) {
@@ -44,7 +44,7 @@ export function extractBearerToken(req) {
   return match ? match[1].trim() : null;
 }
 
-export function requireAuth(req, res, next) {
+export async function requireAuth(req, res, next) {
   try {
     const token = extractBearerToken(req);
     if (!token) {
@@ -52,14 +52,14 @@ export function requireAuth(req, res, next) {
     }
 
     const tokenHash = hashSessionToken(token);
-    const row = repositories.users.findSessionWithUser(tokenHash);
+    const row = await repositories.users.findSessionWithUser(tokenHash);
 
     if (!row) {
       return res.status(401).json({ error: "Invalid or expired session" });
     }
 
     if (new Date(row.expires_at).getTime() <= Date.now()) {
-      revokeSession(tokenHash);
+      await revokeSession(tokenHash);
       return res.status(401).json({ error: "Session expired. Please sign in again." });
     }
 

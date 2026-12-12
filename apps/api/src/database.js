@@ -1,16 +1,18 @@
 import { DatabaseSync } from "node:sqlite";
-import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { hashPassword, hashSessionToken, verifyPassword } from "./utils/crypto.js";
+import { round2 } from "./utils/math.js";
+
+export { hashPassword, hashSessionToken, round2, verifyPassword };
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 export const dbPath = process.env.DB_PATH
   ? resolve(process.env.DB_PATH)
   : resolve(__dirname, "../data/stockwise.db");
-
-export const round2 = (value) => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 
 const SEED_SUBCATEGORIES = {
   "Food & Beverage": ["Grains & Pulses", "Oils", "Sweeteners", "Beverages", "Cereal", "Spices", "Dairy & Bakery", "Snacks"],
@@ -29,27 +31,7 @@ const SEED_ITEMS = [
   { id: "ITM-007", description: "Turmeric Powder (हल्दी पाउडर)", category: "Food & Beverage", subcategory: "Spices", quantity: 5, unit: "kg", location: "Main Warehouse", pack_dimension: "10x500g Packs", status: "pending", entered_at: "2026-09-11", created_by: "usr_manager", created_at: "2026-09-11T08:00:00.000Z" }
 ];
 
-export function hashPassword(password) {
-  const salt = randomBytes(16).toString("hex");
-  const derived = scryptSync(String(password), salt, 64).toString("hex");
-  return `${salt}:${derived}`;
-}
-
-export function verifyPassword(password, storedHash) {
-  if (!password || !storedHash || typeof storedHash !== "string") return false;
-  const parts = storedHash.split(":");
-  if (parts.length !== 2) return false;
-  const [salt, hexDigest] = parts;
-  if (!salt || !hexDigest) return false;
-  const expected = Buffer.from(hexDigest, "hex");
-  const actual = scryptSync(String(password), salt, 64);
-  if (expected.length !== actual.length) return false;
-  return timingSafeEqual(expected, actual);
-}
-
-export function hashSessionToken(token) {
-  return createHash("sha256").update(String(token)).digest("hex");
-}
+// Crypto helpers re-exported from ./utils/crypto.js
 
 function normalizeParamValue(value) {
   return value === undefined ? null : value;
@@ -815,6 +797,84 @@ export const MIGRATIONS = [
         CREATE INDEX IF NOT EXISTS idx_payments_invoice ON payments (invoice_id, payment_date);
       `);
     }
+  },
+  {
+    version: 4,
+    name: "004_idempotency_versioning_journal",
+    requiresForeignKeysOff: false,
+    up: (targetDb) => {
+      const invCols = targetDb.prepare("PRAGMA table_info(inventory_items)").all().map((c) => c.name);
+      if (!invCols.includes("version")) {
+        targetDb.exec("ALTER TABLE inventory_items ADD COLUMN version INTEGER NOT NULL DEFAULT 1;");
+      }
+
+      const invoiceCols = targetDb.prepare("PRAGMA table_info(purchase_invoices)").all().map((c) => c.name);
+      if (!invoiceCols.includes("version")) {
+        targetDb.exec("ALTER TABLE purchase_invoices ADD COLUMN version INTEGER NOT NULL DEFAULT 1;");
+      }
+
+      targetDb.exec(`
+        CREATE TABLE IF NOT EXISTS idempotency_keys (
+          id TEXT PRIMARY KEY,
+          idempotency_key TEXT NOT NULL,
+          method TEXT NOT NULL,
+          path TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          request_hash TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('in_progress', 'completed', 'failed')),
+          response_status INTEGER,
+          response_body TEXT,
+          error_message TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          expires_at TEXT NOT NULL,
+          UNIQUE (user_id, method, path, idempotency_key)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_idempotency_keys_expires
+          ON idempotency_keys (expires_at);
+
+        CREATE TABLE IF NOT EXISTS operation_journal (
+          id TEXT PRIMARY KEY,
+          operation_type TEXT NOT NULL,
+          entity_type TEXT,
+          entity_id TEXT,
+          idempotency_key TEXT,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'failed', 'compensated', 'compensation_failed')),
+          payload_json TEXT,
+          error_message TEXT,
+          created_by TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_operation_journal_status
+          ON operation_journal (status, created_at DESC);
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_invoice_txref
+          ON payments (invoice_id, lower(trim(transaction_reference)))
+          WHERE transaction_reference IS NOT NULL AND trim(transaction_reference) <> '';
+      `);
+    },
+    down: (targetDb) => {
+      targetDb.exec(`
+        DROP INDEX IF EXISTS idx_payments_invoice_txref;
+        DROP INDEX IF EXISTS idx_operation_journal_status;
+        DROP INDEX IF EXISTS idx_idempotency_keys_expires;
+        DROP TABLE IF EXISTS operation_journal;
+        DROP TABLE IF EXISTS idempotency_keys;
+      `);
+
+      const invCols = targetDb.prepare("PRAGMA table_info(inventory_items)").all().map((c) => c.name);
+      if (invCols.includes("version")) {
+        targetDb.exec("ALTER TABLE inventory_items DROP COLUMN version;");
+      }
+
+      const invoiceCols = targetDb.prepare("PRAGMA table_info(purchase_invoices)").all().map((c) => c.name);
+      if (invoiceCols.includes("version")) {
+        targetDb.exec("ALTER TABLE purchase_invoices DROP COLUMN version;");
+      }
+    }
   }
 ];
 
@@ -837,14 +897,14 @@ export function runMigrationsOn(targetDb, options = {}) {
     if (appliedStmt.get(migration.version)) continue;
 
     if (
-      migration.version === 3 &&
+      (migration.version === 3 || migration.version === 4) &&
       filePath &&
       filePath !== ":memory:" &&
       existsSync(filePath) &&
       appliedStmt.get(1)
     ) {
       targetDb.raw.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-      const backupPath = `${filePath}.pre-v3.bak`;
+      const backupPath = `${filePath}.pre-v${migration.version}.bak`;
       if (!existsSync(backupPath)) {
         copyFileSync(filePath, backupPath);
       }
@@ -992,14 +1052,20 @@ export function seedInitialDataOn(targetDb) {
   })();
 }
 
-mkdirSync(dirname(dbPath), { recursive: true });
+let cachedSqliteDb = null;
 
-const rawDb = new DatabaseSync(dbPath);
-rawDb.exec("PRAGMA journal_mode = WAL;");
-rawDb.exec("PRAGMA foreign_keys = ON;");
-rawDb.exec("PRAGMA busy_timeout = 5000;");
+export function getSqliteDb() {
+  if (cachedSqliteDb) return cachedSqliteDb;
 
-export const db = createDbWrapper(rawDb);
+  mkdirSync(dirname(dbPath), { recursive: true });
+  const rawDb = new DatabaseSync(dbPath);
+  rawDb.exec("PRAGMA journal_mode = WAL;");
+  rawDb.exec("PRAGMA foreign_keys = ON;");
+  rawDb.exec("PRAGMA busy_timeout = 5000;");
 
-runMigrationsOn(db, { filePath: dbPath });
-seedInitialDataOn(db);
+  const wrapper = createDbWrapper(rawDb);
+  runMigrationsOn(wrapper, { filePath: dbPath });
+  seedInitialDataOn(wrapper);
+  cachedSqliteDb = wrapper;
+  return cachedSqliteDb;
+}

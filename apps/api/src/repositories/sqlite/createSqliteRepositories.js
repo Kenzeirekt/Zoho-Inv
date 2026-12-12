@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { ConflictError } from "../../errors.js";
 
@@ -31,6 +32,7 @@ function mapInventoryRow(row) {
     pack_dimension: row.pack_dimension ?? null,
     packDimension: row.pack_dimension ?? null,
     status: row.status,
+    version: Number(row.version ?? 1),
     image: row.image ?? null,
     notes: row.notes ?? null,
     entered_at: row.entered_at,
@@ -95,6 +97,7 @@ function mapInvoiceRow(row) {
     totalAmount: Number(row.total_amount),
     total_amount: Number(row.total_amount),
     status: row.status,
+    version: Number(row.version ?? 1),
     notes: row.notes ?? null,
     createdBy: row.created_by ?? null,
     created_by: row.created_by ?? null,
@@ -148,113 +151,167 @@ function mapPaymentRow(row) {
 }
 
 export function createSqliteRepositories(db) {
+  const txStorage = new AsyncLocalStorage();
+  let txQueue = Promise.resolve();
+
+  function runSerialized(fn) {
+    if (txStorage.getStore()) {
+      return Promise.resolve().then(fn);
+    }
+    const next = txQueue.then(fn, fn);
+    txQueue = next.catch(() => {});
+    return next;
+  }
+
   const transactionManager = {
-    runInTransaction(fn) {
-      return db.transaction(fn)();
+    async runInTransaction(fn) {
+      if (txStorage.getStore()) {
+        return await fn();
+      }
+
+      return runSerialized(async () => {
+        db.raw.exec("BEGIN IMMEDIATE;");
+        try {
+          const result = await txStorage.run(true, () => fn());
+          db.raw.exec("COMMIT;");
+          return result;
+        } catch (err) {
+          try {
+            db.raw.exec("ROLLBACK;");
+          } catch (rollbackErr) {
+            console.error("SQLite transaction ROLLBACK failed:", rollbackErr);
+          }
+          throw err;
+        }
+      });
     }
   };
 
   const health = {
-    ping() {
-      db.prepare("SELECT 1 AS ok").get();
-      return true;
+    async ping() {
+      return runSerialized(() => {
+        db.prepare("SELECT 1 AS ok").get();
+        return { ok: true, adapter: "sqlite" };
+      });
     }
   };
 
   const users = {
-    count() {
-      return db.prepare("SELECT COUNT(*) AS count FROM users").get()?.count || 0;
+    async count() {
+      return runSerialized(() => db.prepare("SELECT COUNT(*) AS count FROM users").get()?.count || 0);
     },
-    findById(id) {
-      return db
-        .prepare("SELECT id, username, email, full_name, role, assigned_category, is_active, created_at FROM users WHERE id = ?")
-        .get(id);
-    },
-    findByIdentifier(identifier) {
-      return db
-        .prepare("SELECT * FROM users WHERE lower(username) = lower(?) OR lower(email) = lower(?)")
-        .get(identifier, identifier);
-    },
-    listAll() {
-      return db
-        .prepare("SELECT id, username, email, full_name, role, assigned_category, is_active, created_at FROM users ORDER BY created_at ASC")
-        .all();
-    },
-    create({ id, username, email, fullName, role, assignedCategory, passwordHash }) {
-      try {
-        db.prepare(`
-          INSERT INTO users (id, username, email, full_name, role, assigned_category, password_hash)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).run(id, username, email, fullName, role, assignedCategory ?? null, passwordHash);
-        return this.findById(id);
-      } catch (err) {
-        if (err?.message?.includes("UNIQUE constraint failed: users")) {
-          throw new ConflictError("A user with that username or email already exists");
-        }
-        throw err;
-      }
-    },
-    purgeExpiredSessions(nowIso) {
-      db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(nowIso);
-    },
-    createSession({ tokenHash, userId, expiresAt }) {
-      db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(
-        tokenHash,
-        userId,
-        expiresAt
+    async findById(id) {
+      return runSerialized(() =>
+        db
+          .prepare("SELECT id, username, email, full_name, role, assigned_category, is_active, created_at FROM users WHERE id = ?")
+          .get(id)
       );
     },
-    findSessionWithUser(tokenHash) {
-      return db
-        .prepare(`
-          SELECT
-            s.token_hash,
-            s.expires_at,
-            u.id,
-            u.username,
-            u.email,
-            u.full_name,
-            u.role,
-            u.assigned_category,
-            u.is_active,
-            u.created_at
-          FROM sessions s
-          JOIN users u ON u.id = s.user_id
-          WHERE s.token_hash = ?
-        `)
-        .get(tokenHash);
+    async findByIdentifier(identifier) {
+      return runSerialized(() =>
+        db
+          .prepare("SELECT * FROM users WHERE lower(username) = lower(?) OR lower(email) = lower(?)")
+          .get(identifier, identifier)
+      );
     },
-    deleteSession(tokenHash) {
+    async listAll() {
+      return runSerialized(() =>
+        db
+          .prepare("SELECT id, username, email, full_name, role, assigned_category, is_active, created_at FROM users ORDER BY created_at ASC")
+          .all()
+      );
+    },
+    async create({ id, username, email, fullName, role, assignedCategory, passwordHash }) {
+      return runSerialized(() => {
+        try {
+          db.prepare(`
+            INSERT INTO users (id, username, email, full_name, role, assigned_category, password_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+          `).run(id, username, email, fullName, role, assignedCategory ?? null, passwordHash);
+          return db
+            .prepare("SELECT id, username, email, full_name, role, assigned_category, is_active, created_at FROM users WHERE id = ?")
+            .get(id);
+        } catch (err) {
+          if (err?.message?.includes("UNIQUE constraint failed: users")) {
+            throw new ConflictError("A user with that username or email already exists");
+          }
+          throw err;
+        }
+      });
+    },
+    async purgeExpiredSessions(nowIso) {
+      return runSerialized(() => {
+        db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(nowIso);
+      });
+    },
+    async createSession({ tokenHash, userId, expiresAt }) {
+      return runSerialized(() => {
+        db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(
+          tokenHash,
+          userId,
+          expiresAt
+        );
+      });
+    },
+    async findSessionWithUser(tokenHash) {
+      return runSerialized(() =>
+        db
+          .prepare(`
+            SELECT
+              s.token_hash,
+              s.expires_at,
+              u.id,
+              u.username,
+              u.email,
+              u.full_name,
+              u.role,
+              u.assigned_category,
+              u.is_active,
+              u.created_at
+            FROM sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ?
+          `)
+          .get(tokenHash)
+      );
+    },
+    async deleteSession(tokenHash) {
       if (!tokenHash) return;
-      db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+      return runSerialized(() => {
+        db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+      });
     }
   };
 
   const categories = {
-    exists(name) {
-      return Boolean(db.prepare("SELECT name FROM categories WHERE name = ?").get(name));
+    async exists(name) {
+      return runSerialized(() => Boolean(db.prepare("SELECT name FROM categories WHERE name = ?").get(name)));
     },
-    listSubcategoriesMap() {
-      const catRows = db.prepare("SELECT name FROM categories ORDER BY rowid ASC").all();
-      const subRows = db.prepare("SELECT category_name, name FROM subcategories ORDER BY rowid ASC").all();
-      const map = {};
-      for (const cat of catRows) {
-        map[cat.name] = [];
-      }
-      for (const row of subRows) {
-        if (!map[row.category_name]) map[row.category_name] = [];
-        map[row.category_name].push(row.name);
-      }
-      return map;
+    async listSubcategoriesMap() {
+      return runSerialized(() => {
+        const catRows = db.prepare("SELECT name FROM categories ORDER BY rowid ASC").all();
+        const subRows = db.prepare("SELECT category_name, name FROM subcategories ORDER BY rowid ASC").all();
+        const map = {};
+        for (const cat of catRows) {
+          map[cat.name] = [];
+        }
+        for (const row of subRows) {
+          if (!map[row.category_name]) map[row.category_name] = [];
+          map[row.category_name].push(row.name);
+        }
+        return map;
+      });
     },
-    findCanonicalSubcategory(categoryName, subcategoryName) {
-      const row = db
-        .prepare("SELECT name FROM subcategories WHERE category_name = ? AND lower(name) = lower(?)")
-        .get(String(categoryName || "").trim(), String(subcategoryName || "").trim());
-      return row ? row.name : null;
+    async findCanonicalSubcategory(categoryName, subcategoryName) {
+      return runSerialized(() => {
+        const row = db
+          .prepare("SELECT name FROM subcategories WHERE category_name = ? AND lower(name) = lower(?)")
+          .get(String(categoryName || "").trim(), String(subcategoryName || "").trim());
+        return row ? row.name : null;
+      });
     },
-    addSubcategory(categoryName, subcategoryName) {
-      return transactionManager.runInTransaction(() => {
+    async addSubcategory(categoryName, subcategoryName) {
+      return transactionManager.runInTransaction(async () => {
         const cleanCategory = String(categoryName || "").trim();
         const cleanSub = String(subcategoryName || "").trim();
 
@@ -291,130 +348,144 @@ export function createSqliteRepositories(db) {
   };
 
   const suppliers = {
-    list({ search = "", activeOnly = false } = {}) {
-      const cleanQuery = String(search || "").trim();
-      const rows = db
-        .prepare(`
-          SELECT *
-          FROM suppliers
-          WHERE (@activeOnly = 0 OR is_active = 1)
-            AND (@query = '' OR name LIKE @like OR COALESCE(contact_person, '') LIKE @like OR COALESCE(phone, '') LIKE @like OR COALESCE(email, '') LIKE @like OR COALESCE(tax_id, '') LIKE @like)
-          ORDER BY name COLLATE NOCASE ASC
-        `)
-        .all({
-          activeOnly: activeOnly ? 1 : 0,
-          query: cleanQuery,
-          like: `%${cleanQuery}%`
-        });
-      return rows.map(mapSupplierRow);
+    async list({ search = "", activeOnly = false } = {}) {
+      return runSerialized(() => {
+        const cleanQuery = String(search || "").trim();
+        const rows = db
+          .prepare(`
+            SELECT *
+            FROM suppliers
+            WHERE (@activeOnly = 0 OR is_active = 1)
+              AND (@query = '' OR name LIKE @like OR COALESCE(contact_person, '') LIKE @like OR COALESCE(phone, '') LIKE @like OR COALESCE(email, '') LIKE @like OR COALESCE(tax_id, '') LIKE @like)
+            ORDER BY name COLLATE NOCASE ASC
+          `)
+          .all({
+            activeOnly: activeOnly ? 1 : 0,
+            query: cleanQuery,
+            like: `%${cleanQuery}%`
+          });
+        return rows.map(mapSupplierRow);
+      });
     },
-    findById(id) {
-      const row = db.prepare("SELECT * FROM suppliers WHERE id = ?").get(id);
-      return mapSupplierRow(row);
+    async findById(id) {
+      return runSerialized(() => {
+        const row = db.prepare("SELECT * FROM suppliers WHERE id = ?").get(id);
+        return mapSupplierRow(row);
+      });
     },
-    findByName(name) {
-      const cleanName = String(name || "").trim();
-      if (!cleanName) return null;
-      const row = db
-        .prepare("SELECT * FROM suppliers WHERE lower(trim(name)) = lower(trim(?))")
-        .get(cleanName);
-      return mapSupplierRow(row);
+    async findByName(name) {
+      return runSerialized(() => {
+        const cleanName = String(name || "").trim();
+        if (!cleanName) return null;
+        const row = db
+          .prepare("SELECT * FROM suppliers WHERE lower(trim(name)) = lower(trim(?))")
+          .get(cleanName);
+        return mapSupplierRow(row);
+      });
     },
-    create({ id, name, contactPerson = null, phone = null, email = null, address = null, taxId = null, notes = null, isActive = true }) {
-      const supId = id || `SUP-${randomUUID().slice(0, 8).toUpperCase()}`;
-      try {
-        db.prepare(`
-          INSERT INTO suppliers (id, name, contact_person, phone, email, address, tax_id, notes, is_active)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          supId,
-          String(name).trim(),
-          contactPerson || null,
-          phone || null,
-          email || null,
-          address || null,
-          taxId || null,
-          notes || null,
-          isActive ? 1 : 0
-        );
-        return this.findById(supId);
-      } catch (err) {
-        if (err?.message?.includes("UNIQUE constraint failed")) {
-          throw new ConflictError(`Supplier '${String(name).trim()}' already exists`);
+    async create({ id, name, contactPerson = null, phone = null, email = null, address = null, taxId = null, notes = null, isActive = true }) {
+      return runSerialized(() => {
+        const supId = id || `SUP-${randomUUID().slice(0, 8).toUpperCase()}`;
+        try {
+          db.prepare(`
+            INSERT INTO suppliers (id, name, contact_person, phone, email, address, tax_id, notes, is_active)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            supId,
+            String(name).trim(),
+            contactPerson || null,
+            phone || null,
+            email || null,
+            address || null,
+            taxId || null,
+            notes || null,
+            isActive ? 1 : 0
+          );
+          return mapSupplierRow(db.prepare("SELECT * FROM suppliers WHERE id = ?").get(supId));
+        } catch (err) {
+          if (err?.message?.includes("UNIQUE constraint failed")) {
+            throw new ConflictError(`Supplier '${String(name).trim()}' already exists`);
+          }
+          throw err;
         }
-        throw err;
-      }
+      });
     },
-    update(id, fields) {
-      const existing = this.findById(id);
-      if (!existing) return null;
-      try {
-        db.prepare(`
-          UPDATE suppliers
-          SET name = ?,
-              contact_person = ?,
-              phone = ?,
-              email = ?,
-              address = ?,
-              tax_id = ?,
-              notes = ?,
-              is_active = ?,
-              updated_at = datetime('now')
-          WHERE id = ?
-        `).run(
-          fields.name !== undefined ? String(fields.name).trim() : existing.name,
-          fields.contactPerson !== undefined ? fields.contactPerson : existing.contactPerson,
-          fields.phone !== undefined ? fields.phone : existing.phone,
-          fields.email !== undefined ? fields.email : existing.email,
-          fields.address !== undefined ? fields.address : existing.address,
-          fields.taxId !== undefined ? fields.taxId : existing.taxId,
-          fields.notes !== undefined ? fields.notes : existing.notes,
-          fields.isActive !== undefined ? (fields.isActive ? 1 : 0) : (existing.isActive ? 1 : 0),
-          id
-        );
-        return this.findById(id);
-      } catch (err) {
-        if (err?.message?.includes("UNIQUE constraint failed")) {
-          throw new ConflictError(`Supplier '${String(fields.name).trim()}' already exists`);
+    async update(id, fields) {
+      return runSerialized(() => {
+        const existing = mapSupplierRow(db.prepare("SELECT * FROM suppliers WHERE id = ?").get(id));
+        if (!existing) return null;
+        try {
+          db.prepare(`
+            UPDATE suppliers
+            SET name = ?,
+                contact_person = ?,
+                phone = ?,
+                email = ?,
+                address = ?,
+                tax_id = ?,
+                notes = ?,
+                is_active = ?,
+                updated_at = datetime('now')
+            WHERE id = ?
+          `).run(
+            fields.name !== undefined ? String(fields.name).trim() : existing.name,
+            fields.contactPerson !== undefined ? fields.contactPerson : existing.contactPerson,
+            fields.phone !== undefined ? fields.phone : existing.phone,
+            fields.email !== undefined ? fields.email : existing.email,
+            fields.address !== undefined ? fields.address : existing.address,
+            fields.taxId !== undefined ? fields.taxId : existing.taxId,
+            fields.notes !== undefined ? fields.notes : existing.notes,
+            fields.isActive !== undefined ? (fields.isActive ? 1 : 0) : (existing.isActive ? 1 : 0),
+            id
+          );
+          return mapSupplierRow(db.prepare("SELECT * FROM suppliers WHERE id = ?").get(id));
+        } catch (err) {
+          if (err?.message?.includes("UNIQUE constraint failed")) {
+            throw new ConflictError(`Supplier '${String(fields.name).trim()}' already exists`);
+          }
+          throw err;
         }
-        throw err;
-      }
+      });
     }
   };
 
   const inventory = {
-    search({ query = "", status = null, category = null } = {}) {
-      const cleanQuery = String(query || "").trim();
-      const rows = db
-        .prepare(`
-          SELECT i.*, u.full_name AS created_by_name
-          FROM inventory_items i
-          LEFT JOIN users u ON u.id = i.created_by
-          WHERE (@query = '' OR i.description LIKE @like OR i.category LIKE @like OR i.subcategory LIKE @like OR i.location LIKE @like OR COALESCE(i.notes, '') LIKE @like)
-            AND (@status IS NULL OR i.status = @status)
-            AND (@category IS NULL OR i.category = @category)
-          ORDER BY i.created_at DESC, i.rowid DESC
-        `)
-        .all({
-          query: cleanQuery,
-          like: `%${cleanQuery}%`,
-          status: status || null,
-          category: category || null
-        });
-      return rows.map(mapInventoryRow);
+    async search({ query = "", status = null, category = null } = {}) {
+      return runSerialized(() => {
+        const cleanQuery = String(query || "").trim();
+        const rows = db
+          .prepare(`
+            SELECT i.*, u.full_name AS created_by_name
+            FROM inventory_items i
+            LEFT JOIN users u ON u.id = i.created_by
+            WHERE (@query = '' OR i.description LIKE @like OR i.category LIKE @like OR i.subcategory LIKE @like OR i.location LIKE @like OR COALESCE(i.notes, '') LIKE @like)
+              AND (@status IS NULL OR i.status = @status)
+              AND (@category IS NULL OR i.category = @category)
+            ORDER BY i.created_at DESC, i.rowid DESC
+          `)
+          .all({
+            query: cleanQuery,
+            like: `%${cleanQuery}%`,
+            status: status || null,
+            category: category || null
+          });
+        return rows.map(mapInventoryRow);
+      });
     },
-    findById(id) {
-      const row = db
-        .prepare(`
-          SELECT i.*, u.full_name AS created_by_name
-          FROM inventory_items i
-          LEFT JOIN users u ON u.id = i.created_by
-          WHERE i.id = ?
-        `)
-        .get(id);
-      return mapInventoryRow(row);
+    async findById(id) {
+      return runSerialized(() => {
+        const row = db
+          .prepare(`
+            SELECT i.*, u.full_name AS created_by_name
+            FROM inventory_items i
+            LEFT JOIN users u ON u.id = i.created_by
+            WHERE i.id = ?
+          `)
+          .get(id);
+        return mapInventoryRow(row);
+      });
     },
-    create({
+    async create({
       id,
       description,
       category,
@@ -429,76 +500,146 @@ export function createSqliteRepositories(db) {
       enteredAt,
       createdBy
     }) {
-      db.prepare(`
-        INSERT INTO inventory_items (
-          id, description, category, subcategory, quantity, unit, location,
-          pack_dimension, status, image, notes, entered_at, created_by
-        )
-        VALUES (
-          @id, @description, @category, @subcategory, @quantity, @unit, @location,
-          @packDimension, @status, @image, @notes, @enteredAt, @createdBy
-        )
-      `).run({
-        id,
-        description,
-        category,
-        subcategory,
-        quantity,
-        unit,
-        location,
-        packDimension: packDimension || null,
-        status,
-        image: image || null,
-        notes: notes || null,
-        enteredAt,
-        createdBy
+      return runSerialized(() => {
+        db.prepare(`
+          INSERT INTO inventory_items (
+            id, description, category, subcategory, quantity, unit, location,
+            pack_dimension, status, version, image, notes, entered_at, created_by
+          )
+          VALUES (
+            @id, @description, @category, @subcategory, @quantity, @unit, @location,
+            @packDimension, @status, 1, @image, @notes, @enteredAt, @createdBy
+          )
+        `).run({
+          id,
+          description,
+          category,
+          subcategory,
+          quantity,
+          unit,
+          location,
+          packDimension: packDimension || null,
+          status,
+          image: image || null,
+          notes: notes || null,
+          enteredAt,
+          createdBy
+        });
+        return mapInventoryRow(
+          db
+            .prepare(`
+              SELECT i.*, u.full_name AS created_by_name
+              FROM inventory_items i
+              LEFT JOIN users u ON u.id = i.created_by
+              WHERE i.id = ?
+            `)
+            .get(id)
+        );
       });
-      return this.findById(id);
     },
-    updateDetails(id, fields) {
-      const existing = this.findById(id);
-      if (!existing) return null;
-      db.prepare(`
-        UPDATE inventory_items
-        SET description = ?,
-            category = ?,
-            subcategory = ?,
-            unit = ?,
-            location = ?,
-            pack_dimension = ?,
-            image = ?,
-            notes = ?,
-            updated_at = datetime('now')
-        WHERE id = ?
-      `).run(
-        fields.description !== undefined ? fields.description : existing.description,
-        fields.category !== undefined ? fields.category : existing.category,
-        fields.subcategory !== undefined ? fields.subcategory : existing.subcategory,
-        fields.unit !== undefined ? fields.unit : existing.unit,
-        fields.location !== undefined ? fields.location : existing.location,
-        fields.packDimension !== undefined ? fields.packDimension : existing.packDimension,
-        fields.image !== undefined ? fields.image : existing.image,
-        fields.notes !== undefined ? fields.notes : existing.notes,
-        id
-      );
-      return this.findById(id);
+    async updateDetails(id, fields) {
+      return runSerialized(() => {
+        const existing = mapInventoryRow(
+          db
+            .prepare(`
+              SELECT i.*, u.full_name AS created_by_name
+              FROM inventory_items i
+              LEFT JOIN users u ON u.id = i.created_by
+              WHERE i.id = ?
+            `)
+            .get(id)
+        );
+        if (!existing) return null;
+        const result = db.prepare(`
+          UPDATE inventory_items
+          SET description = ?,
+              category = ?,
+              subcategory = ?,
+              unit = ?,
+              location = ?,
+              pack_dimension = ?,
+              image = ?,
+              notes = ?,
+              version = version + 1,
+              updated_at = datetime('now')
+          WHERE id = ?
+            AND (? IS NULL OR version = ?)
+        `).run(
+          fields.description !== undefined ? fields.description : existing.description,
+          fields.category !== undefined ? fields.category : existing.category,
+          fields.subcategory !== undefined ? fields.subcategory : existing.subcategory,
+          fields.unit !== undefined ? fields.unit : existing.unit,
+          fields.location !== undefined ? fields.location : existing.location,
+          fields.packDimension !== undefined ? fields.packDimension : existing.packDimension,
+          fields.image !== undefined ? fields.image : existing.image,
+          fields.notes !== undefined ? fields.notes : existing.notes,
+          id,
+          fields.expectedVersion !== undefined ? Number(fields.expectedVersion) : null,
+          fields.expectedVersion !== undefined ? Number(fields.expectedVersion) : null
+        );
+        if (result.changes === 0) {
+          throw new ConflictError("Concurrent item update detected; please retry");
+        }
+        return mapInventoryRow(
+          db
+            .prepare(`
+              SELECT i.*, u.full_name AS created_by_name
+              FROM inventory_items i
+              LEFT JOIN users u ON u.id = i.created_by
+              WHERE i.id = ?
+            `)
+            .get(id)
+        );
+      });
     },
-    setQuantityAndStatus(id, { quantity, status }) {
-      const existing = this.findById(id);
-      if (!existing) return null;
-      db.prepare(`
-        UPDATE inventory_items
-        SET quantity = ?,
-            status = COALESCE(?, status),
-            updated_at = datetime('now')
-        WHERE id = ?
-      `).run(quantity, status ?? null, id);
-      return this.findById(id);
+    async setQuantityAndStatus(id, { quantity, status, expectedQuantity = undefined, expectedVersion = undefined }) {
+      return runSerialized(() => {
+        const existing = mapInventoryRow(
+          db
+            .prepare(`
+              SELECT i.*, u.full_name AS created_by_name
+              FROM inventory_items i
+              LEFT JOIN users u ON u.id = i.created_by
+              WHERE i.id = ?
+            `)
+            .get(id)
+        );
+        if (!existing) return null;
+        const result = db.prepare(`
+          UPDATE inventory_items
+          SET quantity = @quantity,
+              status = COALESCE(@status, status),
+              version = version + 1,
+              updated_at = datetime('now')
+          WHERE id = @id
+            AND (@expectedQuantity IS NULL OR ABS(quantity - @expectedQuantity) < 0.0001)
+            AND (@expectedVersion IS NULL OR version = @expectedVersion)
+        `).run({
+          id,
+          quantity,
+          status: status ?? null,
+          expectedQuantity: expectedQuantity !== undefined ? Number(expectedQuantity) : null,
+          expectedVersion: expectedVersion !== undefined ? Number(expectedVersion) : null
+        });
+        if (result.changes === 0) {
+          throw new ConflictError("Concurrent stock modification detected; please retry");
+        }
+        return mapInventoryRow(
+          db
+            .prepare(`
+              SELECT i.*, u.full_name AS created_by_name
+              FROM inventory_items i
+              LEFT JOIN users u ON u.id = i.created_by
+              WHERE i.id = ?
+            `)
+            .get(id)
+        );
+      });
     }
   };
 
   const stockMovements = {
-    create({
+    async create({
       id,
       inventoryItemId,
       movementType,
@@ -512,125 +653,149 @@ export function createSqliteRepositories(db) {
       referenceId = null,
       createdBy
     }) {
-      const movId = id || randomUUID();
-      db.prepare(`
-        INSERT INTO stock_movements (
-          id, inventory_item_id, movement_type, quantity, quantity_before, quantity_after,
-          source_location, destination_location, reason, reference_type, reference_id, created_by
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        movId,
-        inventoryItemId,
-        movementType,
-        quantity,
-        quantityBefore,
-        quantityAfter,
-        sourceLocation || null,
-        destinationLocation || null,
-        reason,
-        referenceType || null,
-        referenceId || null,
-        createdBy
-      );
-      return this.findById(movId);
+      return runSerialized(() => {
+        const movId = id || randomUUID();
+        db.prepare(`
+          INSERT INTO stock_movements (
+            id, inventory_item_id, movement_type, quantity, quantity_before, quantity_after,
+            source_location, destination_location, reason, reference_type, reference_id, created_by
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          movId,
+          inventoryItemId,
+          movementType,
+          quantity,
+          quantityBefore,
+          quantityAfter,
+          sourceLocation || null,
+          destinationLocation || null,
+          reason,
+          referenceType || null,
+          referenceId || null,
+          createdBy
+        );
+        const row = db
+          .prepare(`
+            SELECT m.*, u.full_name AS created_by_name
+            FROM stock_movements m
+            LEFT JOIN users u ON u.id = m.created_by
+            WHERE m.id = ?
+          `)
+          .get(movId);
+        return mapStockMovementRow(row);
+      });
     },
-    findById(id) {
-      const row = db
-        .prepare(`
-          SELECT m.*, u.full_name AS created_by_name
-          FROM stock_movements m
-          LEFT JOIN users u ON u.id = m.created_by
-          WHERE m.id = ?
-        `)
-        .get(id);
-      return mapStockMovementRow(row);
+    async findById(id) {
+      return runSerialized(() => {
+        const row = db
+          .prepare(`
+            SELECT m.*, u.full_name AS created_by_name
+            FROM stock_movements m
+            LEFT JOIN users u ON u.id = m.created_by
+            WHERE m.id = ?
+          `)
+          .get(id);
+        return mapStockMovementRow(row);
+      });
     },
-    listByItemId(inventoryItemId) {
-      const rows = db
-        .prepare(`
-          SELECT m.*, u.full_name AS created_by_name
-          FROM stock_movements m
-          LEFT JOIN users u ON u.id = m.created_by
-          WHERE m.inventory_item_id = ?
-          ORDER BY m.created_at DESC, m.rowid DESC
-        `)
-        .all(inventoryItemId);
-      return rows.map(mapStockMovementRow);
+    async listByItemId(inventoryItemId) {
+      return runSerialized(() => {
+        const rows = db
+          .prepare(`
+            SELECT m.*, u.full_name AS created_by_name
+            FROM stock_movements m
+            LEFT JOIN users u ON u.id = m.created_by
+            WHERE m.inventory_item_id = ?
+            ORDER BY m.created_at DESC, m.rowid DESC
+          `)
+          .all(inventoryItemId);
+        return rows.map(mapStockMovementRow);
+      });
     }
   };
 
   const purchaseInvoices = {
-    list({ supplierId = null, status = null, search = "" } = {}) {
-      const cleanSearch = String(search || "").trim();
-      const rows = db
-        .prepare(`
-          SELECT pi.*, s.name AS supplier_name
-          FROM purchase_invoices pi
-          JOIN suppliers s ON s.id = pi.supplier_id
-          WHERE (@supplierId IS NULL OR pi.supplier_id = @supplierId)
-            AND (@status IS NULL OR pi.status = @status)
-            AND (@search = '' OR pi.invoice_number LIKE @like OR s.name LIKE @like OR COALESCE(pi.notes, '') LIKE @like)
-          ORDER BY pi.invoice_date DESC, pi.created_at DESC, pi.rowid DESC
-        `)
-        .all({
-          supplierId: supplierId || null,
-          status: status || null,
-          search: cleanSearch,
-          like: `%${cleanSearch}%`
-        });
-      return rows.map(mapInvoiceRow);
+    async list({ supplierId = null, status = null, search = "" } = {}) {
+      return runSerialized(() => {
+        const cleanSearch = String(search || "").trim();
+        const rows = db
+          .prepare(`
+            SELECT pi.*, s.name AS supplier_name
+            FROM purchase_invoices pi
+            JOIN suppliers s ON s.id = pi.supplier_id
+            WHERE (@supplierId IS NULL OR pi.supplier_id = @supplierId)
+              AND (@status IS NULL OR pi.status = @status)
+              AND (@search = '' OR pi.invoice_number LIKE @like OR s.name LIKE @like OR COALESCE(pi.notes, '') LIKE @like)
+            ORDER BY pi.invoice_date DESC, pi.created_at DESC, pi.rowid DESC
+          `)
+          .all({
+            supplierId: supplierId || null,
+            status: status || null,
+            search: cleanSearch,
+            like: `%${cleanSearch}%`
+          });
+        return rows.map(mapInvoiceRow);
+      });
     },
-    findById(id) {
-      const row = db
-        .prepare(`
-          SELECT pi.*, s.name AS supplier_name
-          FROM purchase_invoices pi
-          JOIN suppliers s ON s.id = pi.supplier_id
-          WHERE pi.id = ?
-        `)
-        .get(id);
-      return mapInvoiceRow(row);
+    async findById(id) {
+      return runSerialized(() => {
+        const row = db
+          .prepare(`
+            SELECT pi.*, s.name AS supplier_name
+            FROM purchase_invoices pi
+            JOIN suppliers s ON s.id = pi.supplier_id
+            WHERE pi.id = ?
+          `)
+          .get(id);
+        return mapInvoiceRow(row);
+      });
     },
-    findByInvoiceNumber(invoiceNumber) {
-      const row = db
-        .prepare(`
-          SELECT pi.*, s.name AS supplier_name
-          FROM purchase_invoices pi
-          JOIN suppliers s ON s.id = pi.supplier_id
-          WHERE pi.invoice_number = ?
-        `)
-        .get(invoiceNumber);
-      return mapInvoiceRow(row);
+    async findByInvoiceNumber(invoiceNumber) {
+      return runSerialized(() => {
+        const row = db
+          .prepare(`
+            SELECT pi.*, s.name AS supplier_name
+            FROM purchase_invoices pi
+            JOIN suppliers s ON s.id = pi.supplier_id
+            WHERE pi.invoice_number = ?
+          `)
+          .get(invoiceNumber);
+        return mapInvoiceRow(row);
+      });
     },
-    listByItemId(inventoryItemId) {
-      const rows = db
-        .prepare(`
-          SELECT DISTINCT pi.*, s.name AS supplier_name
-          FROM purchase_invoices pi
-          JOIN suppliers s ON s.id = pi.supplier_id
-          JOIN purchase_invoice_lines l ON l.invoice_id = pi.id
-          WHERE l.inventory_item_id = ?
-          ORDER BY pi.created_at DESC, pi.rowid DESC
-        `)
-        .all(inventoryItemId);
-      return rows.map(mapInvoiceRow);
+    async listByItemId(inventoryItemId) {
+      return runSerialized(() => {
+        const rows = db
+          .prepare(`
+            SELECT DISTINCT pi.*, s.name AS supplier_name
+            FROM purchase_invoices pi
+            JOIN suppliers s ON s.id = pi.supplier_id
+            JOIN purchase_invoice_lines l ON l.invoice_id = pi.id
+            WHERE l.inventory_item_id = ?
+            ORDER BY pi.created_at DESC, pi.rowid DESC
+          `)
+          .all(inventoryItemId);
+        return rows.map(mapInvoiceRow);
+      });
     },
-    findLatestByItemId(inventoryItemId) {
-      const row = db
-        .prepare(`
-          SELECT pi.*, s.name AS supplier_name
-          FROM purchase_invoices pi
-          JOIN suppliers s ON s.id = pi.supplier_id
-          JOIN purchase_invoice_lines l ON l.invoice_id = pi.id
-          WHERE l.inventory_item_id = ?
-          ORDER BY pi.created_at DESC, pi.rowid DESC
-          LIMIT 1
-        `)
-        .get(inventoryItemId);
-      return mapInvoiceRow(row);
+    async findLatestByItemId(inventoryItemId) {
+      return runSerialized(() => {
+        const row = db
+          .prepare(`
+            SELECT pi.*, s.name AS supplier_name
+            FROM purchase_invoices pi
+            JOIN suppliers s ON s.id = pi.supplier_id
+            JOIN purchase_invoice_lines l ON l.invoice_id = pi.id
+            WHERE l.inventory_item_id = ?
+            ORDER BY pi.created_at DESC, pi.rowid DESC
+            LIMIT 1
+          `)
+          .get(inventoryItemId);
+        return mapInvoiceRow(row);
+      });
     },
-    create({
+    async create({
       id,
       invoiceNumber,
       invoiceDate,
@@ -645,128 +810,177 @@ export function createSqliteRepositories(db) {
       notes = null,
       createdBy = null
     }) {
-      const invId = id || `INV-${randomUUID().slice(0, 8).toUpperCase()}`;
-      try {
-        db.prepare(`
-          INSERT INTO purchase_invoices (
-            id, invoice_number, invoice_date, supplier_id, purchase_method,
-            subtotal, discount, tax_amount, other_charges, total_amount,
-            status, notes, created_by
+      return runSerialized(() => {
+        const invId = id || `INV-${randomUUID().slice(0, 8).toUpperCase()}`;
+        try {
+          db.prepare(`
+            INSERT INTO purchase_invoices (
+              id, invoice_number, invoice_date, supplier_id, purchase_method,
+              subtotal, discount, tax_amount, other_charges, total_amount,
+              status, version, notes, created_by
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+          `).run(
+            invId,
+            invoiceNumber,
+            invoiceDate,
+            supplierId,
+            purchaseMethod,
+            subtotal,
+            discount,
+            taxAmount,
+            otherCharges,
+            totalAmount,
+            status,
+            notes || null,
+            createdBy || null
+          );
+          const row = db
+            .prepare(`
+              SELECT pi.*, s.name AS supplier_name
+              FROM purchase_invoices pi
+              JOIN suppliers s ON s.id = pi.supplier_id
+              WHERE pi.id = ?
+            `)
+            .get(invId);
+          return mapInvoiceRow(row);
+        } catch (err) {
+          if (err?.message?.includes("UNIQUE constraint failed: purchase_invoices.invoice_number")) {
+            throw new ConflictError("Duplicate invoice number: an invoice with this number already exists");
+          }
+          throw err;
+        }
+      });
+    },
+    async update(id, fields) {
+      return runSerialized(() => {
+        const existingRow = db
+          .prepare(`
+            SELECT pi.*, s.name AS supplier_name
+            FROM purchase_invoices pi
+            JOIN suppliers s ON s.id = pi.supplier_id
+            WHERE pi.id = ?
+          `)
+          .get(id);
+        const existing = mapInvoiceRow(existingRow);
+        if (!existing) return null;
+        try {
+          const expectedVersion = fields.expectedVersion !== undefined ? Number(fields.expectedVersion) : null;
+          const result = db.prepare(`
+            UPDATE purchase_invoices
+            SET invoice_number = ?,
+                invoice_date = ?,
+                supplier_id = ?,
+                purchase_method = ?,
+                subtotal = ?,
+                discount = ?,
+                tax_amount = ?,
+                other_charges = ?,
+                total_amount = ?,
+                status = ?,
+                notes = ?,
+                version = version + 1,
+                updated_at = datetime('now')
+            WHERE id = ?
+              AND (? IS NULL OR version = ?)
+          `).run(
+            fields.invoiceNumber !== undefined ? fields.invoiceNumber : existing.invoiceNumber,
+            fields.invoiceDate !== undefined ? fields.invoiceDate : existing.invoiceDate,
+            fields.supplierId !== undefined ? fields.supplierId : existing.supplierId,
+            fields.purchaseMethod !== undefined ? fields.purchaseMethod : existing.purchaseMethod,
+            fields.subtotal !== undefined ? fields.subtotal : existing.subtotal,
+            fields.discount !== undefined ? fields.discount : existing.discount,
+            fields.taxAmount !== undefined ? fields.taxAmount : existing.taxAmount,
+            fields.otherCharges !== undefined ? fields.otherCharges : existing.otherCharges,
+            fields.totalAmount !== undefined ? fields.totalAmount : existing.totalAmount,
+            fields.status !== undefined ? fields.status : existing.status,
+            fields.notes !== undefined ? fields.notes : existing.notes,
+            id,
+            expectedVersion,
+            expectedVersion
+          );
+          if (result.changes === 0) {
+            throw new ConflictError("Concurrent invoice modification detected; please retry");
+          }
+          const updatedRow = db
+            .prepare(`
+              SELECT pi.*, s.name AS supplier_name
+              FROM purchase_invoices pi
+              JOIN suppliers s ON s.id = pi.supplier_id
+              WHERE pi.id = ?
+            `)
+            .get(id);
+          return mapInvoiceRow(updatedRow);
+        } catch (err) {
+          if (err?.message?.includes("UNIQUE constraint failed: purchase_invoices.invoice_number")) {
+            throw new ConflictError("Duplicate invoice number: an invoice with this number already exists");
+          }
+          throw err;
+        }
+      });
+    },
+    async listLinesByInvoiceId(invoiceId) {
+      return runSerialized(() => {
+        const rows = db
+          .prepare("SELECT * FROM purchase_invoice_lines WHERE invoice_id = ? ORDER BY created_at ASC, rowid ASC")
+          .all(invoiceId);
+        return rows.map(mapInvoiceLineRow);
+      });
+    },
+    async listLinesByItemId(inventoryItemId) {
+      return runSerialized(() => {
+        const rows = db
+          .prepare("SELECT * FROM purchase_invoice_lines WHERE inventory_item_id = ? ORDER BY created_at DESC, rowid DESC")
+          .all(inventoryItemId);
+        return rows.map(mapInvoiceLineRow);
+      });
+    },
+    async insertLines(invoiceId, lines) {
+      return transactionManager.runInTransaction(async () => {
+        const stmt = db.prepare(`
+          INSERT INTO purchase_invoice_lines (
+            id, invoice_id, inventory_item_id, description, invoiced_quantity, unit,
+            unit_price, discount, tax_amount, line_total, received_quantity, verification_status
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          invId,
-          invoiceNumber,
-          invoiceDate,
-          supplierId,
-          purchaseMethod,
-          subtotal,
-          discount,
-          taxAmount,
-          otherCharges,
-          totalAmount,
-          status,
-          notes || null,
-          createdBy || null
-        );
-        return this.findById(invId);
-      } catch (err) {
-        if (err?.message?.includes("UNIQUE constraint failed: purchase_invoices.invoice_number")) {
-          throw new ConflictError("Duplicate invoice number: an invoice with this number already exists");
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const line of lines) {
+          stmt.run(
+            line.id || `LINE-${randomUUID().slice(0, 8).toUpperCase()}`,
+            invoiceId,
+            line.inventoryItemId,
+            line.description,
+            line.invoicedQuantity,
+            line.unit,
+            line.unitPrice,
+            line.discount ?? 0,
+            line.taxAmount ?? 0,
+            line.lineTotal,
+            line.receivedQuantity ?? null,
+            line.verificationStatus || "pending"
+          );
         }
-        throw err;
-      }
+        return db
+          .prepare("SELECT * FROM purchase_invoice_lines WHERE invoice_id = ? ORDER BY created_at ASC, rowid ASC")
+          .all(invoiceId)
+          .map(mapInvoiceLineRow);
+      });
     },
-    update(id, fields) {
-      const existing = this.findById(id);
-      if (!existing) return null;
-      try {
-        db.prepare(`
-          UPDATE purchase_invoices
-          SET invoice_number = ?,
-              invoice_date = ?,
-              supplier_id = ?,
-              purchase_method = ?,
-              subtotal = ?,
-              discount = ?,
-              tax_amount = ?,
-              other_charges = ?,
-              total_amount = ?,
-              status = ?,
-              notes = ?,
-              updated_at = datetime('now')
-          WHERE id = ?
-        `).run(
-          fields.invoiceNumber !== undefined ? fields.invoiceNumber : existing.invoiceNumber,
-          fields.invoiceDate !== undefined ? fields.invoiceDate : existing.invoiceDate,
-          fields.supplierId !== undefined ? fields.supplierId : existing.supplierId,
-          fields.purchaseMethod !== undefined ? fields.purchaseMethod : existing.purchaseMethod,
-          fields.subtotal !== undefined ? fields.subtotal : existing.subtotal,
-          fields.discount !== undefined ? fields.discount : existing.discount,
-          fields.taxAmount !== undefined ? fields.taxAmount : existing.taxAmount,
-          fields.otherCharges !== undefined ? fields.otherCharges : existing.otherCharges,
-          fields.totalAmount !== undefined ? fields.totalAmount : existing.totalAmount,
-          fields.status !== undefined ? fields.status : existing.status,
-          fields.notes !== undefined ? fields.notes : existing.notes,
-          id
-        );
-        return this.findById(id);
-      } catch (err) {
-        if (err?.message?.includes("UNIQUE constraint failed: purchase_invoices.invoice_number")) {
-          throw new ConflictError("Duplicate invoice number: an invoice with this number already exists");
-        }
-        throw err;
-      }
+    async replaceLines(invoiceId, lines) {
+      return transactionManager.runInTransaction(async () => {
+        db.prepare("DELETE FROM purchase_invoice_lines WHERE invoice_id = ?").run(invoiceId);
+        return this.insertLines(invoiceId, lines);
+      });
     },
-    listLinesByInvoiceId(invoiceId) {
-      const rows = db
-        .prepare("SELECT * FROM purchase_invoice_lines WHERE invoice_id = ? ORDER BY created_at ASC, rowid ASC")
-        .all(invoiceId);
-      return rows.map(mapInvoiceLineRow);
+    async listPaymentsByInvoiceId(invoiceId) {
+      return runSerialized(() => {
+        const rows = db
+          .prepare("SELECT * FROM payments WHERE invoice_id = ? ORDER BY payment_date ASC, rowid ASC")
+          .all(invoiceId);
+        return rows.map(mapPaymentRow);
+      });
     },
-    listLinesByItemId(inventoryItemId) {
-      const rows = db
-        .prepare("SELECT * FROM purchase_invoice_lines WHERE inventory_item_id = ? ORDER BY created_at DESC, rowid DESC")
-        .all(inventoryItemId);
-      return rows.map(mapInvoiceLineRow);
-    },
-    insertLines(invoiceId, lines) {
-      const stmt = db.prepare(`
-        INSERT INTO purchase_invoice_lines (
-          id, invoice_id, inventory_item_id, description, invoiced_quantity, unit,
-          unit_price, discount, tax_amount, line_total, received_quantity, verification_status
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      for (const line of lines) {
-        stmt.run(
-          line.id || `LINE-${randomUUID().slice(0, 8).toUpperCase()}`,
-          invoiceId,
-          line.inventoryItemId,
-          line.description,
-          line.invoicedQuantity,
-          line.unit,
-          line.unitPrice,
-          line.discount ?? 0,
-          line.taxAmount ?? 0,
-          line.lineTotal,
-          line.receivedQuantity ?? null,
-          line.verificationStatus || "pending"
-        );
-      }
-      return this.listLinesByInvoiceId(invoiceId);
-    },
-    replaceLines(invoiceId, lines) {
-      db.prepare("DELETE FROM purchase_invoice_lines WHERE invoice_id = ?").run(invoiceId);
-      return this.insertLines(invoiceId, lines);
-    },
-    listPaymentsByInvoiceId(invoiceId) {
-      const rows = db
-        .prepare("SELECT * FROM payments WHERE invoice_id = ? ORDER BY payment_date ASC, rowid ASC")
-        .all(invoiceId);
-      return rows.map(mapPaymentRow);
-    },
-    addPayment({
+    async addPayment({
       id,
       invoiceId,
       paymentDate,
@@ -776,40 +990,224 @@ export function createSqliteRepositories(db) {
       transactionReference = null,
       createdBy = null
     }) {
-      const payId = id || randomUUID();
-      db.prepare(`
-        INSERT INTO payments (
-          id, invoice_id, payment_date, payment_method, payment_source,
-          amount, transaction_reference, created_by
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        payId,
-        invoiceId,
-        paymentDate,
-        paymentMethod,
-        paymentSource,
-        amount,
-        transactionReference || null,
-        createdBy || null
-      );
-      const row = db.prepare("SELECT * FROM payments WHERE id = ?").get(payId);
-      return mapPaymentRow(row);
+      return runSerialized(() => {
+        const payId = id || randomUUID();
+        try {
+          db.prepare(`
+            INSERT INTO payments (
+              id, invoice_id, payment_date, payment_method, payment_source,
+              amount, transaction_reference, created_by
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            payId,
+            invoiceId,
+            paymentDate,
+            paymentMethod,
+            paymentSource,
+            amount,
+            transactionReference || null,
+            createdBy || null
+          );
+        } catch (err) {
+          if (err?.message?.includes("UNIQUE constraint failed")) {
+            throw new ConflictError(
+              `Duplicate payment transaction reference '${transactionReference}' already exists on this invoice`
+            );
+          }
+          throw err;
+        }
+        const row = db.prepare("SELECT * FROM payments WHERE id = ?").get(payId);
+        return mapPaymentRow(row);
+      });
     },
-    replacePayments(invoiceId, payments, createdBy = null) {
-      db.prepare("DELETE FROM payments WHERE invoice_id = ?").run(invoiceId);
-      for (const entry of payments) {
-        this.addPayment({
-          invoiceId,
-          paymentDate: entry.paymentDate,
-          paymentMethod: entry.paymentMethod,
-          paymentSource: entry.paymentSource,
-          amount: entry.amount,
-          transactionReference: entry.transactionReference || null,
-          createdBy: entry.createdBy ?? createdBy ?? null
-        });
-      }
-      return this.listPaymentsByInvoiceId(invoiceId);
+    async replacePayments(invoiceId, payments, createdBy = null) {
+      return transactionManager.runInTransaction(async () => {
+        db.prepare("DELETE FROM payments WHERE invoice_id = ?").run(invoiceId);
+        for (const entry of payments) {
+          await this.addPayment({
+            invoiceId,
+            paymentDate: entry.paymentDate,
+            paymentMethod: entry.paymentMethod,
+            paymentSource: entry.paymentSource,
+            amount: entry.amount,
+            transactionReference: entry.transactionReference || null,
+            createdBy: entry.createdBy ?? createdBy ?? null
+          });
+        }
+        return db
+          .prepare("SELECT * FROM payments WHERE invoice_id = ? ORDER BY payment_date ASC, rowid ASC")
+          .all(invoiceId)
+          .map(mapPaymentRow);
+      });
+    }
+  };
+
+  const idempotency = {
+    async acquire({ key, method, path, userId, requestHash, ttlSeconds = 86400 }) {
+      return transactionManager.runInTransaction(async () => {
+        const nowIso = new Date().toISOString();
+        const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+        db.prepare("DELETE FROM idempotency_keys WHERE expires_at <= ?").run(nowIso);
+
+        const existing = db
+          .prepare(`
+            SELECT * FROM idempotency_keys
+            WHERE user_id = ? AND method = ? AND path = ? AND idempotency_key = ?
+          `)
+          .get(userId, method, path, key);
+
+        if (existing) {
+          if (existing.request_hash !== requestHash) {
+            return { state: "conflict" };
+          }
+          if (existing.status === "completed") {
+            return {
+              state: "replay",
+              statusCode: Number(existing.response_status || 200),
+              body: existing.response_body ? JSON.parse(existing.response_body) : null
+            };
+          }
+          if (existing.status === "in_progress") {
+            return { state: "in_progress" };
+          }
+          db.prepare(`
+            UPDATE idempotency_keys
+            SET status = 'in_progress', error_message = NULL, updated_at = datetime('now'), expires_at = ?
+            WHERE id = ?
+          `).run(expiresAt, existing.id);
+          return { state: "acquired", id: existing.id };
+        }
+
+        const id = `IDEM-${randomUUID().slice(0, 12).toUpperCase()}`;
+        db.prepare(`
+          INSERT INTO idempotency_keys (
+            id, idempotency_key, method, path, user_id, request_hash, status, expires_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, 'in_progress', ?)
+        `).run(id, key, method, path, userId, requestHash, expiresAt);
+
+        return { state: "acquired", id };
+      });
+    },
+    async complete({ key, method, path, userId, responseStatus, responseBody }) {
+      return runSerialized(() => {
+        db.prepare(`
+          UPDATE idempotency_keys
+          SET status = 'completed',
+              response_status = ?,
+              response_body = ?,
+              error_message = NULL,
+              updated_at = datetime('now')
+          WHERE user_id = ? AND method = ? AND path = ? AND idempotency_key = ?
+        `).run(
+          Number(responseStatus || 200),
+          JSON.stringify(responseBody ?? null),
+          userId,
+          method,
+          path,
+          key
+        );
+      });
+    },
+    async fail({ key, method, path, userId, errorMessage = null }) {
+      return runSerialized(() => {
+        db.prepare(`
+          UPDATE idempotency_keys
+          SET status = 'failed',
+              error_message = ?,
+              updated_at = datetime('now')
+          WHERE user_id = ? AND method = ? AND path = ? AND idempotency_key = ? AND status = 'in_progress'
+        `).run(errorMessage ? String(errorMessage).slice(0, 500) : null, userId, method, path, key);
+      });
+    }
+  };
+
+  function mapJournalRow(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      operationType: row.operation_type,
+      entityType: row.entity_type ?? null,
+      entityId: row.entity_id ?? null,
+      idempotencyKey: row.idempotency_key ?? null,
+      status: row.status,
+      payload: row.payload_json ? JSON.parse(row.payload_json) : null,
+      errorMessage: row.error_message ?? null,
+      createdBy: row.created_by ?? null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    };
+  }
+
+  const operationJournal = {
+    async begin({
+      id = `OP-${randomUUID().slice(0, 12).toUpperCase()}`,
+      operationType,
+      entityType = null,
+      entityId = null,
+      idempotencyKey = null,
+      payload = null,
+      createdBy = null
+    }) {
+      return runSerialized(() => {
+        db.prepare(`
+          INSERT INTO operation_journal (
+            id, operation_type, entity_type, entity_id, idempotency_key, status, payload_json, created_by
+          )
+          VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+        `).run(
+          id,
+          operationType,
+          entityType,
+          entityId,
+          idempotencyKey,
+          payload ? JSON.stringify(payload) : null,
+          createdBy
+        );
+        return mapJournalRow(db.prepare("SELECT * FROM operation_journal WHERE id = ?").get(id));
+      });
+    },
+    async markCompleted(id) {
+      return runSerialized(() => {
+        db.prepare(`
+          UPDATE operation_journal
+          SET status = 'completed', error_message = NULL, updated_at = datetime('now')
+          WHERE id = ?
+        `).run(id);
+        return mapJournalRow(db.prepare("SELECT * FROM operation_journal WHERE id = ?").get(id));
+      });
+    },
+    async markCompensated(id, errorMessage = null) {
+      return runSerialized(() => {
+        db.prepare(`
+          UPDATE operation_journal
+          SET status = 'compensated', error_message = ?, updated_at = datetime('now')
+          WHERE id = ?
+        `).run(errorMessage ? String(errorMessage).slice(0, 1000) : null, id);
+        return mapJournalRow(db.prepare("SELECT * FROM operation_journal WHERE id = ?").get(id));
+      });
+    },
+    async markCompensationFailed(id, errorMessage = null) {
+      return runSerialized(() => {
+        db.prepare(`
+          UPDATE operation_journal
+          SET status = 'compensation_failed', error_message = ?, updated_at = datetime('now')
+          WHERE id = ?
+        `).run(errorMessage ? String(errorMessage).slice(0, 1000) : null, id);
+        return mapJournalRow(db.prepare("SELECT * FROM operation_journal WHERE id = ?").get(id));
+      });
+    },
+    async findById(id) {
+      return runSerialized(() => mapJournalRow(db.prepare("SELECT * FROM operation_journal WHERE id = ?").get(id)));
+    },
+    async listByStatus(status = null) {
+      return runSerialized(() => {
+        const rows = status
+          ? db.prepare("SELECT * FROM operation_journal WHERE status = ? ORDER BY created_at DESC, rowid DESC").all(status)
+          : db.prepare("SELECT * FROM operation_journal ORDER BY created_at DESC, rowid DESC").all();
+        return rows.map(mapJournalRow);
+      });
     }
   };
 
@@ -821,6 +1219,8 @@ export function createSqliteRepositories(db) {
     suppliers,
     inventory,
     stockMovements,
-    purchaseInvoices
+    purchaseInvoices,
+    idempotency,
+    operationJournal
   };
 }

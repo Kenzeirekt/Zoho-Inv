@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { canAccessCategory } from "../auth.js";
-import { round2 } from "../database.js";
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "../errors.js";
+import { round2 } from "../utils/math.js";
 import { MOVEMENT_TYPES } from "./stockMovementService.js";
 
 function computePaymentSummary(totalAmount, payments) {
@@ -11,24 +11,24 @@ function computePaymentSummary(totalAmount, payments) {
 }
 
 export function createPurchasingService(repos, supplierService, stockMovementService) {
-  function assertUserCanAccessInvoiceLines(user, lines) {
+  async function assertUserCanAccessInvoiceLines(user, lines) {
     if (user.role === "manager") return;
     for (const line of lines) {
-      const item = repos.inventory.findById(line.inventoryItemId);
+      const item = await repos.inventory.findById(line.inventoryItemId);
       if (item && !canAccessCategory(user, item.category)) {
         throw new ForbiddenError(`Access denied for item '${item.id}' in category '${item.category}'`);
       }
     }
   }
 
-  function normalizeAndValidateLines(rawLines, user) {
+  async function normalizeAndValidateLines(rawLines, user) {
     if (!Array.isArray(rawLines) || rawLines.length === 0) {
       throw new ValidationError("At least one purchase invoice line is required");
     }
 
     const normalized = [];
     for (const raw of rawLines) {
-      const item = repos.inventory.findById(raw.inventoryItemId);
+      const item = await repos.inventory.findById(raw.inventoryItemId);
       if (!item) {
         throw new NotFoundError(`Inventory item not found: ${raw.inventoryItemId}`);
       }
@@ -155,43 +155,42 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
     };
   }
 
-  function listInvoices({ supplierId = null, status = null, search = "" } = {}, user) {
-    const invoices = repos.purchaseInvoices.list({ supplierId, status, search });
-    if (user.role === "manager") {
-      return invoices.map((inv) => {
-        const lines = repos.purchaseInvoices.listLinesByInvoiceId(inv.id);
-        const payments = repos.purchaseInvoices.listPaymentsByInvoiceId(inv.id);
-        const { totalPaid, outstandingBalance } = computePaymentSummary(inv.totalAmount, payments);
-        return { ...inv, lineCount: lines.length, totalPaid, outstandingBalance };
-      });
+  async function listInvoices({ supplierId = null, status = null, search = "" } = {}, user) {
+    const invoices = await repos.purchaseInvoices.list({ supplierId, status, search });
+    const enriched = [];
+
+    for (const inv of invoices) {
+      const lines = await repos.purchaseInvoices.listLinesByInvoiceId(inv.id);
+      if (user.role !== "manager") {
+        let allowed = true;
+        for (const line of lines) {
+          const item = await repos.inventory.findById(line.inventoryItemId);
+          if (!item || !canAccessCategory(user, item.category)) {
+            allowed = false;
+            break;
+          }
+        }
+        if (!allowed) continue;
+      }
+      const payments = await repos.purchaseInvoices.listPaymentsByInvoiceId(inv.id);
+      const { totalPaid, outstandingBalance } = computePaymentSummary(inv.totalAmount, payments);
+      enriched.push({ ...inv, lineCount: lines.length, totalPaid, outstandingBalance });
     }
 
-    return invoices
-      .map((inv) => {
-        const lines = repos.purchaseInvoices.listLinesByInvoiceId(inv.id);
-        const allowed = lines.every((line) => {
-          const item = repos.inventory.findById(line.inventoryItemId);
-          return item && canAccessCategory(user, item.category);
-        });
-        if (!allowed) return null;
-        const payments = repos.purchaseInvoices.listPaymentsByInvoiceId(inv.id);
-        const { totalPaid, outstandingBalance } = computePaymentSummary(inv.totalAmount, payments);
-        return { ...inv, lineCount: lines.length, totalPaid, outstandingBalance };
-      })
-      .filter(Boolean);
+    return enriched;
   }
 
-  function getInvoiceDetail(invoiceId, user) {
-    const invoice = repos.purchaseInvoices.findById(invoiceId);
+  async function getInvoiceDetail(invoiceId, user) {
+    const invoice = await repos.purchaseInvoices.findById(invoiceId);
     if (!invoice) {
       throw new NotFoundError("Purchase invoice not found");
     }
 
-    const lines = repos.purchaseInvoices.listLinesByInvoiceId(invoice.id);
-    assertUserCanAccessInvoiceLines(user, lines);
+    const lines = await repos.purchaseInvoices.listLinesByInvoiceId(invoice.id);
+    await assertUserCanAccessInvoiceLines(user, lines);
 
-    const supplier = repos.suppliers.findById(invoice.supplierId);
-    const payments = repos.purchaseInvoices.listPaymentsByInvoiceId(invoice.id);
+    const supplier = await repos.suppliers.findById(invoice.supplierId);
+    const payments = await repos.purchaseInvoices.listPaymentsByInvoiceId(invoice.id);
     const { totalPaid, outstandingBalance } = computePaymentSummary(invoice.totalAmount, payments);
 
     return {
@@ -204,19 +203,19 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
     };
   }
 
-  function createInvoice(payload, user) {
-    return repos.transactionManager.runInTransaction(() => {
-      const supplier = supplierService.resolveOrCreateSupplier({
+  async function createInvoice(payload, user) {
+    return repos.transactionManager.runInTransaction(async () => {
+      const supplier = await supplierService.resolveOrCreateSupplier({
         supplierId: payload.supplierId,
         supplierName: payload.supplier
       });
 
-      const normalizedLines = normalizeAndValidateLines(payload.lines, user);
+      const normalizedLines = await normalizeAndValidateLines(payload.lines, user);
       const payments = payload.payments || [];
       const totals = computeHeaderTotalsAndStatus(payload, normalizedLines, payments);
 
       const invoiceId = `INV-${randomUUID().slice(0, 8).toUpperCase()}`;
-      const invoice = repos.purchaseInvoices.create({
+      const invoice = await repos.purchaseInvoices.create({
         id: invoiceId,
         invoiceNumber: payload.invoiceNumber,
         invoiceDate: payload.invoiceDate,
@@ -232,15 +231,14 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
         createdBy: user.id
       });
 
-      const lines = repos.purchaseInvoices.insertLines(invoiceId, normalizedLines);
-      const savedPayments = repos.purchaseInvoices.replacePayments(invoiceId, payments, user.id);
+      const lines = await repos.purchaseInvoices.insertLines(invoiceId, normalizedLines);
+      const savedPayments = await repos.purchaseInvoices.replacePayments(invoiceId, payments, user.id);
 
-      // Optional stock intake when invoice lines carry receiveIntoStock flag
       for (const line of normalizedLines) {
         if (payload.receiveIntoStock || line.receiveIntoStock) {
           const qtyToReceive = line.receivedQuantity ?? line.invoicedQuantity;
           if (qtyToReceive > 0) {
-            stockMovementService.recordMovement({
+            await stockMovementService.recordMovement({
               inventoryItemId: line.inventoryItemId,
               movementType: MOVEMENT_TYPES.STOCK_IN,
               quantity: qtyToReceive,
@@ -265,35 +263,37 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
     });
   }
 
-  function updateInvoice(invoiceId, payload, user) {
-    return repos.transactionManager.runInTransaction(() => {
-      const existing = repos.purchaseInvoices.findById(invoiceId);
+  async function updateInvoice(invoiceId, payload, user) {
+    return repos.transactionManager.runInTransaction(async () => {
+      const existing = await repos.purchaseInvoices.findById(invoiceId);
       if (!existing) {
         throw new NotFoundError("Purchase invoice not found");
       }
 
-      const existingLines = repos.purchaseInvoices.listLinesByInvoiceId(invoiceId);
-      assertUserCanAccessInvoiceLines(user, existingLines);
+      const existingLines = await repos.purchaseInvoices.listLinesByInvoiceId(invoiceId);
+      await assertUserCanAccessInvoiceLines(user, existingLines);
 
       const supplier =
         payload.supplierId || payload.supplier
-          ? supplierService.resolveOrCreateSupplier({
+          ? await supplierService.resolveOrCreateSupplier({
               supplierId: payload.supplierId,
               supplierName: payload.supplier
             })
-          : repos.suppliers.findById(existing.supplierId);
+          : await repos.suppliers.findById(existing.supplierId);
 
       const normalizedLines = payload.lines
-        ? normalizeAndValidateLines(payload.lines, user)
-        : existingLines.map((l) => ({
-            ...l,
-            item: repos.inventory.findById(l.inventoryItemId)
-          }));
+        ? await normalizeAndValidateLines(payload.lines, user)
+        : await Promise.all(
+            existingLines.map(async (l) => ({
+              ...l,
+              item: await repos.inventory.findById(l.inventoryItemId)
+            }))
+          );
 
       const nextPayments =
         payload.payments !== undefined
           ? payload.payments
-          : repos.purchaseInvoices.listPaymentsByInvoiceId(invoiceId);
+          : await repos.purchaseInvoices.listPaymentsByInvoiceId(invoiceId);
 
       const totals = computeHeaderTotalsAndStatus(
         {
@@ -308,7 +308,7 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
         nextPayments
       );
 
-      const updatedInvoice = repos.purchaseInvoices.update(invoiceId, {
+      const updatedInvoice = await repos.purchaseInvoices.update(invoiceId, {
         invoiceNumber: payload.invoiceNumber ?? existing.invoiceNumber,
         invoiceDate: payload.invoiceDate ?? existing.invoiceDate,
         supplierId: supplier.id,
@@ -319,17 +319,18 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
         otherCharges: totals.otherCharges,
         totalAmount: totals.totalAmount,
         status: totals.status,
-        notes: payload.notes !== undefined ? payload.notes : existing.notes
+        notes: payload.notes !== undefined ? payload.notes : existing.notes,
+        expectedVersion: existing.version
       });
 
       const savedLines = payload.lines
-        ? repos.purchaseInvoices.replaceLines(invoiceId, normalizedLines)
+        ? await repos.purchaseInvoices.replaceLines(invoiceId, normalizedLines)
         : existingLines;
 
       const savedPayments =
         payload.payments !== undefined
-          ? repos.purchaseInvoices.replacePayments(invoiceId, nextPayments, user.id)
-          : repos.purchaseInvoices.listPaymentsByInvoiceId(invoiceId);
+          ? await repos.purchaseInvoices.replacePayments(invoiceId, nextPayments, user.id)
+          : await repos.purchaseInvoices.listPaymentsByInvoiceId(invoiceId);
 
       return {
         invoice: updatedInvoice,
@@ -342,17 +343,29 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
     });
   }
 
-  function addPaymentToInvoice(invoiceId, paymentPayload, user) {
-    return repos.transactionManager.runInTransaction(() => {
-      const invoice = repos.purchaseInvoices.findById(invoiceId);
+  async function addPaymentToInvoice(invoiceId, paymentPayload, user) {
+    return repos.transactionManager.runInTransaction(async () => {
+      const invoice = await repos.purchaseInvoices.findById(invoiceId);
       if (!invoice) {
         throw new NotFoundError("Purchase invoice not found");
       }
 
-      const lines = repos.purchaseInvoices.listLinesByInvoiceId(invoiceId);
-      assertUserCanAccessInvoiceLines(user, lines);
+      const lines = await repos.purchaseInvoices.listLinesByInvoiceId(invoiceId);
+      await assertUserCanAccessInvoiceLines(user, lines);
 
-      const existingPayments = repos.purchaseInvoices.listPaymentsByInvoiceId(invoiceId);
+      const existingPayments = await repos.purchaseInvoices.listPaymentsByInvoiceId(invoiceId);
+      const cleanRef = paymentPayload.transactionReference ? String(paymentPayload.transactionReference).trim() : null;
+      if (
+        cleanRef &&
+        existingPayments.some(
+          (p) => p.transactionReference && p.transactionReference.trim().toLowerCase() === cleanRef.toLowerCase()
+        )
+      ) {
+        throw new ConflictError(
+          `Duplicate payment transaction reference '${cleanRef}' already recorded on this invoice`
+        );
+      }
+
       const existingPaid = round2(existingPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0));
       const newAmount = round2(paymentPayload.amount);
       const nextPaid = round2(existingPaid + newAmount);
@@ -363,13 +376,13 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
         );
       }
 
-      const payment = repos.purchaseInvoices.addPayment({
+      const payment = await repos.purchaseInvoices.addPayment({
         invoiceId: invoice.id,
         paymentDate: paymentPayload.paymentDate,
         paymentMethod: paymentPayload.paymentMethod,
         paymentSource: paymentPayload.paymentSource,
         amount: newAmount,
-        transactionReference: paymentPayload.transactionReference || null,
+        transactionReference: cleanRef,
         createdBy: user.id
       });
 
@@ -382,12 +395,13 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
         }
       }
 
-      const updatedInvoice =
-        nextStatus !== invoice.status
-          ? repos.purchaseInvoices.update(invoice.id, { status: nextStatus })
-          : invoice;
+      // Always update invoice row with expectedVersion so concurrent payments increment and serialize on version
+      const updatedInvoice = await repos.purchaseInvoices.update(invoice.id, {
+        status: nextStatus,
+        expectedVersion: invoice.version
+      });
 
-      const allPayments = repos.purchaseInvoices.listPaymentsByInvoiceId(invoice.id);
+      const allPayments = await repos.purchaseInvoices.listPaymentsByInvoiceId(invoice.id);
       const summary = computePaymentSummary(updatedInvoice.totalAmount, allPayments);
 
       return {
@@ -400,9 +414,9 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
     });
   }
 
-  function reconcileSingleItem(itemId, payload, user, { isUpdate = false } = {}) {
-    return repos.transactionManager.runInTransaction(() => {
-      const item = repos.inventory.findById(itemId);
+  async function reconcileSingleItem(itemId, payload, user, { isUpdate = false } = {}) {
+    return repos.transactionManager.runInTransaction(async () => {
+      const item = await repos.inventory.findById(itemId);
       if (!item) {
         throw new NotFoundError("Item not found");
       }
@@ -410,7 +424,7 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
         throw new ForbiddenError("Access denied for this item's category");
       }
 
-      const existingInvoice = repos.purchaseInvoices.findLatestByItemId(item.id);
+      const existingInvoice = await repos.purchaseInvoices.findLatestByItemId(item.id);
       if (!isUpdate && existingInvoice) {
         throw new ConflictError("An invoice already exists for this item. Use PUT to update reconciliation.");
       }
@@ -474,7 +488,7 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
         }
       }
 
-      const supplier = supplierService.resolveOrCreateSupplier({
+      const supplier = await supplierService.resolveOrCreateSupplier({
         supplierId: payload.supplierId,
         supplierName: payload.supplier
       });
@@ -506,7 +520,7 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
       let invoiceId;
       if (!isUpdate) {
         invoiceId = `INV-${randomUUID().slice(0, 8).toUpperCase()}`;
-        repos.purchaseInvoices.create({
+        await repos.purchaseInvoices.create({
           id: invoiceId,
           invoiceNumber: payload.invoiceNumber,
           invoiceDate: payload.invoiceDate,
@@ -521,7 +535,7 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
           notes: payload.notes || null,
           createdBy: user.id
         });
-        repos.purchaseInvoices.insertLines(invoiceId, [
+        await repos.purchaseInvoices.insertLines(invoiceId, [
           {
             inventoryItemId: item.id,
             description: item.description,
@@ -537,7 +551,7 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
         ]);
       } else {
         invoiceId = existingInvoice.id;
-        repos.purchaseInvoices.update(invoiceId, {
+        await repos.purchaseInvoices.update(invoiceId, {
           invoiceNumber: payload.invoiceNumber,
           invoiceDate: payload.invoiceDate,
           supplierId: supplier.id,
@@ -548,9 +562,10 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
           otherCharges,
           totalAmount: computedTotal,
           status: invoiceStatus,
-          notes: payload.notes || null
+          notes: payload.notes || null,
+          expectedVersion: existingInvoice.version
         });
-        repos.purchaseInvoices.replaceLines(invoiceId, [
+        await repos.purchaseInvoices.replaceLines(invoiceId, [
           {
             inventoryItemId: item.id,
             description: item.description,
@@ -566,11 +581,11 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
         ]);
       }
 
-      repos.purchaseInvoices.replacePayments(invoiceId, payload.payments, user.id);
+      await repos.purchaseInvoices.replacePayments(invoiceId, payload.payments, user.id);
 
       const qtyDelta = round2(verifiedQty - Number(item.quantity));
       if (Math.abs(qtyDelta) > 0.0001) {
-        stockMovementService.recordMovement({
+        await stockMovementService.recordMovement({
           inventoryItemId: item.id,
           movementType: qtyDelta > 0 ? MOVEMENT_TYPES.ADJUSTMENT_IN : MOVEMENT_TYPES.ADJUSTMENT_OUT,
           quantity: Math.abs(qtyDelta),
@@ -581,9 +596,11 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
           nextStatus: payload.status
         });
       } else {
-        repos.inventory.setQuantityAndStatus(item.id, {
+        await repos.inventory.setQuantityAndStatus(item.id, {
           quantity: verifiedQty,
-          status: payload.status
+          status: payload.status,
+          expectedQuantity: round2(item.quantity),
+          expectedVersion: item.version
         });
       }
 
