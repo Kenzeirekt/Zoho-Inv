@@ -5,3 +5,6 @@ apps/api/data/*.db-shm
 apps/api/data/*.db-wal
 .env
 .DS_Store
+
+# SQLite migration backups
+apps/api/data/*.bak
