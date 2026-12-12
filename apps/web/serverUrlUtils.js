@@ -9,20 +9,36 @@ export function isLocalhostUrl(url) {
   );
 }
 
+export function isLanIpv4Url(url) {
+  return /^https?:\/\/(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})(:\d+)?$/i.test(
+    String(url || "").trim().replace(/\/+$/, "")
+  );
+}
+
 /**
- * HTTPS is required whenever running inside a Capacitor native shell (where cleartext
- * is disabled) or on any non-local / HTTPS web origin. Plaintext HTTP is only allowed
- * for loopback development origins (`http://localhost` / `http://127.0.0.1`) during
- * non-native local HTTP browser development.
+ * Determines whether HTTPS is required for server connection based on runtime context:
+ * - Android Debug APK: allows HTTP (LAN / IP or hostname)
+ * - Android Release APK: requires HTTPS
+ * - Local browser development: allows HTTP loopback
+ * - Hosted production web: requires HTTPS
  */
 export function isHttpsRequiredForConnection({
   isNative = false,
+  isDebugBuild = false,
   pageProtocol = "https:",
   pageHostname = ""
 } = {}) {
-  if (isNative) return true;
-  if (String(pageProtocol || "").toLowerCase() !== "http:") return true;
-  return !isLoopbackHostname(pageHostname);
+  if (isNative) {
+    return !isDebugBuild;
+  }
+  const cleanProtocol = String(pageProtocol || "").toLowerCase().replace(/:$/, "");
+  if (!isLoopbackHostname(pageHostname)) {
+    return true;
+  }
+  if (cleanProtocol === "http" && isLoopbackHostname(pageHostname)) {
+    return false;
+  }
+  return true;
 }
 
 export function normalizeServerUrl(url, runtimeContext = {}) {
@@ -37,7 +53,7 @@ export function normalizeServerUrl(url, runtimeContext = {}) {
   }
 
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error("Server URL must use https:// (or http://localhost in local development)");
+    throw new Error("Server URL must use https:// (or http:// in Android debug / local dev)");
   }
 
   if (parsed.username || parsed.password) {
@@ -45,12 +61,17 @@ export function normalizeServerUrl(url, runtimeContext = {}) {
   }
 
   if (parsed.protocol === "http:") {
-    const isLocalHttpDev =
-      !isHttpsRequiredForConnection(runtimeContext) && isLoopbackHostname(parsed.hostname);
-    if (!isLocalHttpDev) {
-      throw new Error(
-        "Production and Android configurations require an HTTPS backend URL (https://...)."
+    const httpsRequired = isHttpsRequiredForConnection(runtimeContext);
+    const isAllowedHttp =
+      !httpsRequired && (
+        isLoopbackHostname(parsed.hostname) ||
+        (Boolean(runtimeContext.isNative && runtimeContext.isDebugBuild) && isLanIpv4Url(trimmed))
       );
+    if (!isAllowedHttp) {
+      if (runtimeContext.isNative) {
+        throw new Error("Production Android APK builds require an HTTPS backend URL (https://...).");
+      }
+      throw new Error("Production and hosted web configurations require an HTTPS backend URL (https://...).");
     }
   }
 

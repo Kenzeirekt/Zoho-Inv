@@ -2452,7 +2452,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
 
     // Runtime HTTPS policy checks
     assert.equal(
-      isHttpsRequiredForConnection({ isNative: true, pageProtocol: "https:", pageHostname: "localhost" }),
+      isHttpsRequiredForConnection({ isNative: true, isDebugBuild: false, pageProtocol: "https:", pageHostname: "localhost" }),
       true
     );
     assert.equal(
@@ -2490,16 +2490,41 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     // Remote non-loopback HTTP still rejected even in local dev
     assert.throws(
       () => normalizeServerUrl("http://192.168.1.50:3000", { isNative: false, pageProtocol: "http:", pageHostname: "localhost" }),
-      /HTTPS/
+      /Production and hosted web configurations require an HTTPS backend URL/
     );
 
     // Initial URL resolver clears insecure saved HTTP URL when running on Android or HTTPS web
     const resolvedNative = resolveInitialServerUrl({
       savedUrl: "http://localhost:3000",
       envUrl: "",
-      runtimeContext: { isNative: true, pageProtocol: "https:", pageHostname: "localhost" }
+      runtimeContext: { isNative: true, isDebugBuild: false, pageProtocol: "https:", pageHostname: "localhost" }
     });
     assert.equal(resolvedNative.apiBaseUrl, "");
     assert.equal(resolvedNative.clearedInvalidSavedUrl, true);
+
+    // Android Debug APK: permits HTTP LAN IPv4 or loopback
+    assert.equal(
+      isHttpsRequiredForConnection({ isNative: true, isDebugBuild: true, pageProtocol: "https:", pageHostname: "localhost" }),
+      false
+    );
+    assert.equal(
+      normalizeServerUrl("http://192.168.1.50:3000/", { isNative: true, isDebugBuild: true }),
+      "http://192.168.1.50:3000"
+    );
+    assert.equal(
+      normalizeServerUrl("http://10.0.2.2:3000", { isNative: true, isDebugBuild: true }),
+      "http://10.0.2.2:3000"
+    );
+
+    // Android Release APK: rejects HTTP LAN and requires HTTPS
+    assert.throws(
+      () => normalizeServerUrl("http://192.168.1.50:3000", { isNative: true, isDebugBuild: false }),
+      /HTTPS/
+    );
+    assert.equal(
+      normalizeServerUrl("https://api.resort.local", { isNative: true, isDebugBuild: false }),
+      "https://api.resort.local"
+    );
   });
 });
+

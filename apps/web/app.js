@@ -98,11 +98,20 @@ const isCapacitorNative = () =>
       window.location.protocol === "capacitor:")
   );
 
-const getWebRuntimeContext = () => ({
-  isNative: isCapacitorNative(),
-  pageProtocol: typeof window !== "undefined" ? window.location.protocol : "https:",
-  pageHostname: typeof window !== "undefined" ? window.location.hostname : ""
-});
+const getWebRuntimeContext = () => {
+  let isDebug = false;
+  try {
+    if (typeof window !== "undefined" && window.StockwiseAndroidBuild?.isDebugBuild) {
+      isDebug = Boolean(window.StockwiseAndroidBuild.isDebugBuild());
+    }
+  } catch (_) {}
+  return {
+    isNative: isCapacitorNative(),
+    isDebugBuild: isDebug,
+    pageProtocol: typeof window !== "undefined" ? window.location.protocol : "https:",
+    pageHostname: typeof window !== "undefined" ? window.location.hostname : ""
+  };
+};
 
 const isHostedRemoteWeb = () =>
   typeof window !== "undefined" &&
