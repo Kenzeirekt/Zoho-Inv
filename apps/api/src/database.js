@@ -1075,7 +1075,7 @@ export function rollbackLastMigration(targetDb, targetVersion = 3) {
   return true;
 }
 
-export function seedInitialDataOn(targetDb) {
+export function seedInitialDataOn(targetDb, { includeSampleItems = true } = {}) {
   targetDb.transaction(() => {
     const categoryCount = targetDb.prepare("SELECT COUNT(*) AS count FROM categories").get()?.count || 0;
     if (categoryCount === 0) {
@@ -1122,7 +1122,7 @@ export function seedInitialDataOn(targetDb) {
     }
 
     const itemCount = targetDb.prepare("SELECT COUNT(*) AS count FROM inventory_items").get()?.count || 0;
-    if (itemCount === 0) {
+    if (itemCount === 0 && includeSampleItems) {
       const insertItem = targetDb.prepare(`
         INSERT INTO inventory_items (id, description, category, subcategory, quantity, unit, location, pack_dimension, status, image, notes, entered_at, created_by, created_at)
         VALUES (@id, @description, @category, @subcategory, @quantity, @unit, @location, @pack_dimension, @status, @image, @notes, @entered_at, @created_by, @created_at)
@@ -1179,7 +1179,7 @@ export function getSqliteDb() {
 
   const wrapper = createDbWrapper(rawDb);
   runMigrationsOn(wrapper, { filePath: dbPath });
-  seedInitialDataOn(wrapper);
+  seedInitialDataOn(wrapper, { includeSampleItems: process.env.SEED_SAMPLE_DATA === "true" });
   cachedSqliteDb = wrapper;
   return cachedSqliteDb;
 }
