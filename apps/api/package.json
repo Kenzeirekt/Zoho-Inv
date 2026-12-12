@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "node src/server.js",
     "start": "node src/server.js",
-    "check": "node --check src/server.js"
+    "check": "node --check src/database.js && node --check src/auth.js && node --check src/server.js",
+    "test": "node --test test/api.test.js"
   },
   "dependencies": {
     "@google/genai": "latest",

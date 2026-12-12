@@ -5,31 +5,38 @@ const DEFAULT_SUBCATEGORIES = {
   "Maintenance": ["Electrical", "Plumbing", "Hardware & Tools", "Paints & Solvents"]
 };
 
-const DEFAULT_ITEMS = [
-  { id: "ITM-001", description: "Basmati Rice Premium (বাসমতী চাল)", category: "Food & Beverage", subcategory: "Grains & Pulses", quantity: 10, unit: "kg", location: "Main Warehouse", status: "pending", enteredAt: "2026-09-16", createdBy: "usr_manager", created_at: "2026-09-16T08:00:00.000Z" },
-  { id: "ITM-002", description: "Sunflower Oil (সূর্যমুখী তেল)", category: "Food & Beverage", subcategory: "Oils", quantity: 5, unit: "L", location: "Main Warehouse", status: "pending", enteredAt: "2026-09-15", createdBy: "usr_manager", created_at: "2026-09-15T08:00:00.000Z" },
-  { id: "ITM-003", description: "Masoor Dal (मसूर दाल)", category: "Food & Beverage", subcategory: "Grains & Pulses", quantity: 20, unit: "kg", location: "Main Warehouse", status: "pending", enteredAt: "2026-09-14", createdBy: "usr_manager", created_at: "2026-09-14T08:00:00.000Z" },
-  { id: "ITM-004", description: "Sugar Refined (चीनी)", category: "Food & Beverage", subcategory: "Sweeteners", quantity: 25, unit: "kg", location: "Store Room A", status: "reconciled", enteredAt: "2026-09-14", createdBy: "usr_manager", created_at: "2026-09-14T07:30:00.000Z" },
-  { id: "ITM-005", description: "Green Tea Leaves (সবুজ চা)", category: "Food & Beverage", subcategory: "Beverages", quantity: 2, unit: "kg", location: "Main Warehouse", status: "reconciled", enteredAt: "2026-09-12", createdBy: "usr_manager", created_at: "2026-09-12T08:00:00.000Z" },
-  { id: "ITM-006", description: "Rolled Oats", category: "Food & Beverage", subcategory: "Cereal", quantity: 15, unit: "kg", location: "Store Room B", status: "pending", enteredAt: "2026-09-12", createdBy: "usr_manager", created_at: "2026-09-12T07:00:00.000Z" },
-  { id: "ITM-007", description: "Turmeric Powder (हल्दी पाउडर)", category: "Food & Beverage", subcategory: "Spices", quantity: 5, unit: "kg", location: "Main Warehouse", status: "pending", enteredAt: "2026-09-11", createdBy: "usr_manager", created_at: "2026-09-11T08:00:00.000Z" }
-];
+const STORAGE_KEYS = {
+  apiBase: "stockwise-api-base",
+  cachedItems: "stockwise-cache-items-v1",
+  cachedSubcategories: "stockwise-cache-subcategories-v1",
+  syncQueue: "stockwise-sync-queue-v1"
+};
 
-const getDefaultDraft = () => ({
-  entered: new Date().toISOString().split("T")[0],
+const todayDate = () => new Date().toISOString().split("T")[0];
+const round2 = (value) => Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
+
+const getDefaultDraft = (category = "Food & Beverage") => ({
+  entered: todayDate(),
   description: "",
   quantity: 10,
   unit: "kg",
   location: "Main Warehouse",
   pack: "",
-  notes: ""
+  notes: "",
+  category
 });
 
 const state = {
+  authChecked: false,
+  setupRequired: false,
+  authToken: null,
+  user: null,
+  usersList: [],
   page: "dashboard",
-  role: localStorage.getItem("stockwise-role") || "manager",
   items: [],
   selectedItem: null,
+  selectedDetail: null,
+  reconcileDraft: null,
   payments: [],
   searchQuery: "",
   statusFilter: "all",
@@ -39,6 +46,13 @@ const state = {
   intakeImage: null,
   intakeDraft: getDefaultDraft(),
   showSubcatCreator: false,
+  apiBaseUrl:
+    (typeof localStorage !== "undefined" && localStorage.getItem(STORAGE_KEYS.apiBase)) ||
+    (typeof import.meta !== "undefined" && import.meta.env?.VITE_STOCKWISE_API_BASE) ||
+    "",
+  syncQueue: [],
+  syncing: false,
+  connectionTestResult: null,
   recording: {
     active: false,
     target: null,
@@ -51,17 +65,17 @@ const state = {
 };
 
 const app = document.querySelector("#app");
-const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[char]);
-const money = (value) => `₹ ${Number(value || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-const visibleItems = () => state.role === "manager" ? state.items : state.items.filter((item) => item.category === "Food & Beverage");
+const esc = (value) =>
+  String(value ?? "").replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#039;"
+  })[char]);
 
-function renderItemThumbnail(item) {
-  if (item.image) {
-    return `<div class="item-thumb" style="overflow:hidden;padding:0;background:#e2e8f0"><img src="${item.image}" alt="Product" style="width:100%;height:100%;object-fit:cover;border-radius:10px" /></div>`;
-  }
-  const defaultEmoji = { "Grains & Pulses": "🌾", Oils: "🫗", Sweeteners: "🧂", Beverages: "🍵", Cereal: "🌰", Spices: "🟠", "Dairy & Bakery": "🥛", Snacks: "🍿" }[item.subcategory] || "📦";
-  return `<div class="item-thumb">${defaultEmoji}</div>`;
-}
+const money = (value) =>
+  `₹ ${Number(value || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 const safeFetch = (typeof window !== "undefined" && window.fetch ? window.fetch : fetch).bind(window);
 
@@ -74,203 +88,209 @@ const isCapacitorNative = () =>
       window.location.protocol === "capacitor:")
   );
 
-// Offline-first local persistence store for standalone Android APK & offline fallback
-const LOCAL_KEYS = {
-  items: "stockwise-local-items-v1",
-  subcategories: "stockwise-local-subcategories-v1",
-  reconciliations: "stockwise-local-reconciliations-v1"
-};
-
-function readLocalStore(key, fallback) {
+function readJsonStorage(key, fallback) {
   try {
     const raw = localStorage.getItem(key);
     if (raw) return JSON.parse(raw);
   } catch (_) {}
-  const cloned = JSON.parse(JSON.stringify(fallback));
-  try {
-    localStorage.setItem(key, JSON.stringify(cloned));
-  } catch (_) {}
-  return cloned;
+  return JSON.parse(JSON.stringify(fallback));
 }
 
-function writeLocalStore(key, value) {
+function writeJsonStorage(key, value) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch (err) {
-    console.warn("Local storage write warning:", err);
+    console.warn("Storage write warning:", err);
   }
 }
 
-async function localApi(path, options = {}) {
-  const method = (options.method || "GET").toUpperCase();
-  const body = options.body ? JSON.parse(options.body) : {};
-  const [cleanPath, queryString] = path.split("?");
-
-  if (cleanPath === "/items" && method === "GET") {
-    let items = readLocalStore(LOCAL_KEYS.items, DEFAULT_ITEMS);
-    if (queryString) {
-      const params = new URLSearchParams(queryString);
-      const q = (params.get("search") || "").trim().toLowerCase();
-      const status = params.get("status");
-      const category = params.get("category");
-      items = items.filter((item) => {
-        if (q) {
-          const hit =
-            item.description?.toLowerCase().includes(q) ||
-            item.category?.toLowerCase().includes(q) ||
-            item.location?.toLowerCase().includes(q);
-          if (!hit) return false;
-        }
-        if (status && status !== "all" && item.status !== status) return false;
-        if (category && item.category !== category) return false;
-        return true;
-      });
-    }
-    return items;
-  }
-
-  if (cleanPath === "/items" && method === "POST") {
-    const items = readLocalStore(LOCAL_KEYS.items, DEFAULT_ITEMS);
-    const id = `ITM-${Math.random().toString(36).slice(2, 10).toUpperCase()}`;
-    const created = {
-      id,
-      description: String(body.description || "").trim(),
-      category: String(body.category || "Food & Beverage").trim(),
-      subcategory: String(body.subcategory || "Grains & Pulses").trim(),
-      quantity: Number(body.quantity || 1),
-      unit: String(body.unit || "kg").trim(),
-      location: String(body.location || "Main Warehouse").trim(),
-      enteredAt: body.enteredAt || new Date().toISOString().split("T")[0],
-      createdBy: body.createdBy || "usr_manager",
-      image: body.image || null,
-      notes: body.notes || null,
-      status: "pending",
-      created_at: new Date().toISOString()
-    };
-    if (!created.description) throw new Error("Description is required");
-    items.unshift(created);
-    writeLocalStore(LOCAL_KEYS.items, items);
-    return created;
-  }
-
-  const itemDetailMatch = cleanPath.match(/^\/items\/([^/]+)$/);
-  if (itemDetailMatch && method === "GET") {
-    const itemId = decodeURIComponent(itemDetailMatch[1]);
-    const items = readLocalStore(LOCAL_KEYS.items, DEFAULT_ITEMS);
-    const item = items.find((i) => i.id === itemId);
-    if (!item) throw new Error("Item not found");
-    const reconciliations = readLocalStore(LOCAL_KEYS.reconciliations, {});
-    const rec = reconciliations[itemId] || {};
-    return { item, invoice: rec.invoice || null, payments: rec.payments || [] };
-  }
-
-  const reconcileMatch = cleanPath.match(/^\/items\/([^/]+)\/reconciliation$/);
-  if (reconcileMatch && method === "POST") {
-    const itemId = decodeURIComponent(reconcileMatch[1]);
-    const items = readLocalStore(LOCAL_KEYS.items, DEFAULT_ITEMS);
-    const item = items.find((i) => i.id === itemId);
-    if (!item) throw new Error("Item not found");
-    item.status = body.status || "reconciled";
-    writeLocalStore(LOCAL_KEYS.items, items);
-
-    const invoiceId = `INV-${Math.random().toString(36).slice(2, 10).toUpperCase()}`;
-    const reconciliations = readLocalStore(LOCAL_KEYS.reconciliations, {});
-    reconciliations[itemId] = {
-      invoice: {
-        id: invoiceId,
-        item_id: itemId,
-        invoice_number: body.invoiceNumber,
-        invoice_date: body.invoiceDate,
-        supplier: body.supplier,
-        purchase_method: body.purchaseMethod,
-        total_amount: body.totalAmount,
-        notes: body.notes || null
-      },
-      payments: body.payments || []
-    };
-    writeLocalStore(LOCAL_KEYS.reconciliations, reconciliations);
-    return { itemId, invoiceId, status: item.status };
-  }
-
-  if (cleanPath === "/subcategories" && method === "GET") {
-    return readLocalStore(LOCAL_KEYS.subcategories, DEFAULT_SUBCATEGORIES);
-  }
-
-  if (cleanPath === "/subcategories" && method === "POST") {
-    const subs = readLocalStore(LOCAL_KEYS.subcategories, DEFAULT_SUBCATEGORIES);
-    const category = String(body.category || "").trim();
-    const cleanSub = String(body.subcategory || "").trim();
-    if (!category || !cleanSub) throw new Error("Category and subcategory name are required");
-    if (!subs[category]) subs[category] = [];
-    if (!subs[category].includes(cleanSub)) subs[category].push(cleanSub);
-    writeLocalStore(LOCAL_KEYS.subcategories, subs);
-    return { category, subcategories: subs[category], added: cleanSub };
-  }
-
-  if (cleanPath === "/ai/transcribe-voice" && method === "POST") {
-    return { text: "বাসমতী চাল প্রিমিয়াম (Basmati Rice Premium 10kg)" };
-  }
-
-  if (cleanPath === "/ai/analyze-voice" && method === "POST") {
-    return {
-      transcription: "দশ কেজি প্রিমিয়াম বাসমতী চাল মেইন ওয়্যারহাউস",
-      description: "বাসমতী চাল প্রিমিয়াম (Basmati Rice)",
-      category: "Food & Beverage",
-      subcategory: "Grains & Pulses",
-      quantity: 10,
-      unit: "kg",
-      location: "Main Warehouse",
-      notes: "Voice dictated receipt - quality approved"
-    };
-  }
-
-  if (cleanPath === "/ai/analyze-image" && method === "POST") {
-    return {
-      description: "সূর্যমুখী তেল রিফাইনড (Sunflower Oil 5L Can)",
-      category: "Food & Beverage",
-      subcategory: "Oils",
-      quantity: 5,
-      unit: "L",
-      location: "Store Room A",
-      notes: "Scanned from product packaging label - seal intact"
-    };
-  }
-
-  throw new Error(`Unsupported offline route: ${cleanPath}`);
+function loadSyncQueue() {
+  state.syncQueue = readJsonStorage(STORAGE_KEYS.syncQueue, []);
 }
 
-const api = async (path, options = {}) => {
-  const customBase = localStorage.getItem("stockwise-api-base") || "";
-  if (isCapacitorNative() && !customBase) {
-    return localApi(path, options);
+function saveSyncQueue() {
+  writeJsonStorage(STORAGE_KEYS.syncQueue, state.syncQueue);
+}
+
+function normalizeApiBase(url) {
+  const trimmed = String(url || "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  if (!/^https?:\/\//i.test(trimmed)) {
+    throw new Error("Server URL must start with http:// or https://");
+  }
+  return trimmed;
+}
+
+function getApiRoot() {
+  const base = (state.apiBaseUrl || "").trim().replace(/\/+$/, "");
+  return `${base}/api`;
+}
+
+function getHealthUrl() {
+  const base = (state.apiBaseUrl || "").trim().replace(/\/+$/, "");
+  return `${base}/health`;
+}
+
+function visibleItems() {
+  if (!state.user) return [];
+  if (state.user.role === "manager") return state.items;
+  return state.items.filter((item) => item.category === state.user.assignedCategory);
+}
+
+function renderItemThumbnail(item) {
+  if (item.image && (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(item.image) || /^https:\/\//i.test(item.image))) {
+    return `<div class="item-thumb" style="overflow:hidden;padding:0;background:#e2e8f0"><img src="${esc(item.image)}" alt="${esc(item.description || "Product")}" referrerpolicy="no-referrer" style="width:100%;height:100%;object-fit:cover;border-radius:10px" /></div>`;
+  }
+  const defaultEmoji = {
+    "Grains & Pulses": "🌾",
+    Oils: "🫗",
+    Sweeteners: "🧂",
+    Beverages: "🍵",
+    Cereal: "🌰",
+    Spices: "🟠",
+    "Dairy & Bakery": "🥛",
+    Snacks: "🍿"
+  }[item.subcategory] || "📦";
+  return `<div class="item-thumb">${defaultEmoji}</div>`;
+}
+
+async function api(path, options = {}) {
+  const headers = {
+    "Content-Type": "application/json",
+    ...(options.headers || {})
+  };
+  if (state.authToken && !headers.Authorization) {
+    headers.Authorization = `Bearer ${state.authToken}`;
   }
 
+  const base = (state.apiBaseUrl || "").trim().replace(/\/+$/, "");
+  if (isCapacitorNative() && !base) {
+    throw new Error("Configure your Stockwise Server URL in Server & Sync before connecting.");
+  }
+
+  let response;
   try {
-    const response = await safeFetch(`${customBase}/api${path}`, {
-      headers: { "Content-Type": "application/json" },
-      ...options
+    response = await safeFetch(`${getApiRoot()}${path}`, {
+      ...options,
+      headers
     });
-    const contentType = (response.headers.get("content-type") || "").toLowerCase();
+  } catch (networkErr) {
+    const err = new Error("Unable to reach server. Check network or Server URL.");
+    err.isNetworkError = true;
+    throw err;
+  }
 
-    // If Capacitor/static server returned index.html instead of JSON, seamlessly use local device storage
-    if (!contentType.includes("application/json")) {
-      return localApi(path, options);
-    }
+  const contentType = (response.headers.get("content-type") || "").toLowerCase();
+  if (!contentType.includes("application/json")) {
+    const err = new Error("Unexpected server response (non-JSON). Verify Server URL.");
+    err.isNetworkError = true;
+    throw err;
+  }
 
-    const payload = await response.json();
-    if (!response.ok) {
-      throw new Error(payload?.error || "Request failed");
-    }
-    return payload;
-  } catch (err) {
-    if (err instanceof TypeError || /Failed to fetch|NetworkError|Unexpected token/i.test(err.message || "")) {
-      return localApi(path, options);
+  const payload = await response.json();
+  if (!response.ok) {
+    const err = new Error(payload?.error || `Request failed (${response.status})`);
+    err.status = response.status;
+    err.code = payload?.code;
+    if (response.status === 401 && path !== "/auth/login" && path !== "/auth/setup") {
+      state.authToken = null;
+      state.user = null;
+      render();
     }
     throw err;
   }
-};
+  return payload;
+}
 
-const showError = (error) => showToast(error.message || "Something went wrong");
+function queueOfflineMutation({ type, method, path, body, label }) {
+  state.syncQueue.push({
+    id: `Q-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+    type,
+    method,
+    path,
+    body,
+    label,
+    createdAt: new Date().toISOString(),
+    lastError: null
+  });
+  saveSyncQueue();
+}
+
+async function flushSyncQueue() {
+  if (state.syncing || !state.authToken || state.syncQueue.length === 0) return;
+  state.syncing = true;
+  render();
+
+  let syncedCount = 0;
+  const remaining = [];
+
+  for (let i = 0; i < state.syncQueue.length; i += 1) {
+    const entry = state.syncQueue[i];
+    try {
+      await api(entry.path, {
+        method: entry.method,
+        body: JSON.stringify(entry.body)
+      });
+      syncedCount += 1;
+    } catch (err) {
+      if (err.isNetworkError) {
+        remaining.push(...state.syncQueue.slice(i));
+        break;
+      }
+      remaining.push({ ...entry, lastError: err.message });
+    }
+  }
+
+  state.syncQueue = remaining;
+  saveSyncQueue();
+  state.syncing = false;
+
+  if (syncedCount > 0) {
+    await refreshAppData().catch(() => {});
+    showToast(`Synced ${syncedCount} offline action${syncedCount > 1 ? "s" : ""}`);
+  } else if (remaining.some((r) => r.lastError)) {
+    showToast("Some queued changes need attention in Sync Queue");
+  }
+  render();
+}
+
+async function refreshAppData() {
+  if (!state.authToken) return;
+  try {
+    const [items, subs] = await Promise.all([
+      api("/items"),
+      api("/subcategories").catch(() => null)
+    ]);
+    state.items = items;
+    writeJsonStorage(STORAGE_KEYS.cachedItems, items);
+    if (subs) {
+      state.subcategories = subs;
+      writeJsonStorage(STORAGE_KEYS.cachedSubcategories, subs);
+    }
+    if (state.user?.role === "manager") {
+      state.usersList = await api("/users").catch(() => []);
+    }
+  } catch (err) {
+    if (err.isNetworkError) {
+      state.items = readJsonStorage(STORAGE_KEYS.cachedItems, state.items);
+      state.subcategories = readJsonStorage(STORAGE_KEYS.cachedSubcategories, state.subcategories);
+      showToast("Offline mode: showing cached inventory");
+    } else {
+      throw err;
+    }
+  }
+  if (state.user?.role === "category_user" && state.user.assignedCategory) {
+    state.intakeCategory = state.user.assignedCategory;
+  }
+  const activeSubs = state.subcategories[state.intakeCategory] || [];
+  if (!activeSubs.includes(state.intakeSubcategory)) {
+    state.intakeSubcategory = activeSubs[0] || "";
+  }
+}
+
+function showError(error) {
+  showToast(error?.message || "Something went wrong");
+}
 
 function syncIntakeDraftFromDom() {
   if (state.page !== "intake") return;
@@ -293,74 +313,234 @@ function syncIntakeDraftFromDom() {
   if (subEl && subEl.value) state.intakeSubcategory = subEl.value;
 }
 
+function computeReconcileTotals() {
+  const d = state.reconcileDraft;
+  if (!d) return { subtotal: 0, total: 0, paid: 0, outstanding: 0 };
+  const subtotal = round2(d.subtotal);
+  const discount = round2(d.discount);
+  const tax = round2(d.taxAmount);
+  const other = round2(d.otherCharges);
+  const total = round2(Math.max(0, subtotal - discount + tax + other));
+  const paid = round2(state.payments.reduce((sum, p) => sum + Number(p.amount || 0), 0));
+  const outstanding = round2(total - paid);
+  return { subtotal, total, paid, outstanding };
+}
+
+function updateReconcileSummaryDom() {
+  const { total, paid, outstanding } = computeReconcileTotals();
+  const totalEl = document.querySelector("#rec-summary-total");
+  const paidEl = document.querySelector("#rec-summary-paid");
+  const outEl = document.querySelector("#rec-summary-outstanding");
+  const varEl = document.querySelector("#rec-qty-variance");
+
+  if (totalEl) totalEl.textContent = money(total);
+  if (paidEl) paidEl.textContent = money(paid);
+  if (outEl) {
+    outEl.textContent = money(outstanding);
+    outEl.style.color = outstanding < -0.01 ? "var(--danger)" : "";
+  }
+  if (varEl && state.selectedItem && state.reconcileDraft) {
+    const diff = round2(Number(state.reconcileDraft.verifiedQuantity || 0) - Number(state.selectedItem.quantity || 0));
+    varEl.textContent =
+      Math.abs(diff) > 0.0001
+        ? `Variance vs recorded (${state.selectedItem.quantity} ${state.selectedItem.unit}): ${diff > 0 ? "+" : ""}${diff} ${state.selectedItem.unit} (logged automatically on save)`
+        : "Matches recorded intake quantity";
+  }
+}
+
 function render() {
   const pendingCount = visibleItems().filter((item) => item.status === "pending").length;
 
   app.innerHTML = `
-    ${renderMobileApp(pendingCount)}
+    ${renderMobileShell(pendingCount)}
     <div class="toast" id="toast"></div>
   `;
 
   bindEvents();
 }
 
-function renderMobileApp(pendingCount) {
+function renderMobileShell(pendingCount) {
+  if (!state.authChecked) {
+    return `
+      <div class="simulator-canvas">
+        <div class="mobile-device-frame">
+          <div class="phone-top-spacer" aria-hidden="true"></div>
+          <div class="mobile-topbar">
+            <div class="mobile-topbar-title">
+              <div class="brand-mark" style="width:28px;height:28px;font-size:13px;border-width:1.5px;flex-shrink:0">S</div>
+              <div>
+                <div style="font-size:10px;opacity:0.8;font-weight:700;letter-spacing:0.5px;text-transform:uppercase">Stockwise</div>
+                <h2>Connecting</h2>
+              </div>
+            </div>
+          </div>
+          <div class="phone-screen">
+            <div class="mobile-content">
+              <div class="auth-card">
+                <h2>Checking server session...</h2>
+                <p class="auth-subtitle">Connecting to Stockwise API and checking workspace status.</p>
+              </div>
+            </div>
+          </div>
+          <div class="phone-home-indicator"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (!state.authToken || !state.user) {
+    return renderAuthScreen();
+  }
+
   const pageTitle = {
     dashboard: "Overview",
     intake: "Stock Intake",
     selection: `Reconciliation (${pendingCount})`,
-    reconciliation: "Reconcile Item"
+    reconciliation: state.reconcileDraft?.hasExistingInvoice ? "Invoice & Audit" : "Reconcile Item",
+    account: "Account & Sync"
   }[state.page] || "Overview";
+
+  const firstName = (state.user.fullName || state.user.username || "Account").split(" ")[0];
+  const queueBadge = state.syncQueue.length > 0 ? ` (${state.syncQueue.length})` : "";
 
   return `
     <div class="simulator-canvas">
       <div class="mobile-device-frame">
-        <!-- Safe-area spacer below Android system status bar -->
         <div class="phone-top-spacer" aria-hidden="true"></div>
 
-        <!-- Mobile App Bar Header -->
         <div class="mobile-topbar">
           <div class="mobile-topbar-title">
-            ${state.page === "reconciliation" ? `<button type="button" class="button secondary" style="min-height:32px;padding:4px 8px;font-size:12px" data-page="selection">←</button>` : `<div class="brand-mark" style="width:28px;height:28px;font-size:13px;border-width:1.5px;flex-shrink:0">S</div>`}
+            ${state.page === "reconciliation"
+              ? `<button type="button" class="button secondary" style="min-height:32px;padding:4px 8px;font-size:12px" data-page="selection">←</button>`
+              : `<div class="brand-mark" style="width:28px;height:28px;font-size:13px;border-width:1.5px;flex-shrink:0">S</div>`}
             <div style="min-width:0">
               <div style="font-size:10px;opacity:0.8;font-weight:700;letter-spacing:0.5px;text-transform:uppercase">Stockwise</div>
-              <h2>${pageTitle}</h2>
+              <h2>${esc(pageTitle)}</h2>
             </div>
           </div>
           <div class="mobile-topbar-actions">
-            <select class="mobile-role-select" id="role-select" aria-label="Account role">
-              <option value="manager" ${state.role === "manager" ? "selected" : ""}>Admin</option>
-              <option value="user" ${state.role === "user" ? "selected" : ""}>User</option>
-            </select>
-            ${state.page !== "intake" ? `<button class="button secondary" style="min-height:32px;padding:4px 10px;font-size:11px" data-page="intake">＋ Add</button>` : ""}
+            <button type="button" class="user-chip-btn" data-page="account" title="Account and Sync Settings">
+              <span>${esc(firstName)}${esc(queueBadge)}</span>
+            </button>
+            ${state.page !== "intake" ? `<button type="button" class="button secondary" style="min-height:32px;padding:4px 10px;font-size:11px" data-page="intake">＋ Add</button>` : ""}
           </div>
         </div>
 
-        <!-- Phone Scrollable Screen -->
         <div class="phone-screen" id="phone-screen">
           <div class="mobile-content">
+            ${state.syncQueue.length > 0 && state.page !== "account" ? `
+              <div class="sync-banner">
+                <span><strong>${state.syncQueue.length}</strong> offline change${state.syncQueue.length > 1 ? "s" : ""} queued</span>
+                <button type="button" class="button primary" id="banner-sync-btn" style="min-height:32px;padding:4px 10px;font-size:11.5px" ${state.syncing ? "disabled" : ""}>
+                  ${state.syncing ? "Syncing..." : "Sync Now"}
+                </button>
+              </div>
+            ` : ""}
             ${renderCurrentPage()}
           </div>
         </div>
 
-        <!-- Fixed Bottom Tab Bar -->
         <nav class="mobile-tab-bar">
-          <button class="tab-item ${state.page === "dashboard" ? "active" : ""}" data-page="dashboard">
+          <button type="button" class="tab-item ${state.page === "dashboard" ? "active" : ""}" data-page="dashboard">
             <span class="tab-icon">⌂</span>
             <span class="tab-label">Home</span>
           </button>
-          <button class="tab-item ${state.page === "intake" ? "active" : ""}" data-page="intake">
+          <button type="button" class="tab-item ${state.page === "intake" ? "active" : ""}" data-page="intake">
             <span class="tab-icon">＋</span>
             <span class="tab-label">Intake</span>
           </button>
-          <button class="tab-item ${state.page === "selection" || state.page === "reconciliation" ? "active" : ""}" data-page="selection">
+          <button type="button" class="tab-item ${state.page === "selection" || state.page === "reconciliation" ? "active" : ""}" data-page="selection">
             <span class="tab-icon">☷</span>
             <span class="tab-label">Queue</span>
             ${pendingCount > 0 ? `<span class="tab-badge">${pendingCount}</span>` : ""}
           </button>
         </nav>
 
-        <!-- Home Indicator Pill (Desktop Frame Preview Only) -->
+        <div class="phone-home-indicator"></div>
+      </div>
+    </div>
+  `;
+}
+
+function renderAuthScreen() {
+  return `
+    <div class="simulator-canvas">
+      <div class="mobile-device-frame">
+        <div class="phone-top-spacer" aria-hidden="true"></div>
+        <div class="mobile-topbar">
+          <div class="mobile-topbar-title">
+            <div class="brand-mark" style="width:28px;height:28px;font-size:13px;border-width:1.5px;flex-shrink:0">S</div>
+            <div>
+              <div style="font-size:10px;opacity:0.8;font-weight:700;letter-spacing:0.5px;text-transform:uppercase">Stockwise</div>
+              <h2>${state.setupRequired ? "Initial Setup" : "Sign In"}</h2>
+            </div>
+          </div>
+        </div>
+        <div class="phone-screen">
+          <div class="mobile-content">
+            ${state.setupRequired ? `
+              <div class="auth-card">
+                <h2>Create Manager Account</h2>
+                <p class="auth-subtitle">First-run setup: create the primary warehouse manager account to unlock Stockwise.</p>
+                <form id="setup-form">
+                  <div class="field" style="margin-bottom:12px">
+                    <label>Full Name *</label>
+                    <input id="setup-fullname" placeholder="e.g. Anirban Mukherjee" required />
+                  </div>
+                  <div class="field" style="margin-bottom:12px">
+                    <label>Username *</label>
+                    <input id="setup-username" placeholder="e.g. anirban" minlength="3" required />
+                  </div>
+                  <div class="field" style="margin-bottom:12px">
+                    <label>Email *</label>
+                    <input id="setup-email" type="email" placeholder="manager@company.com" required />
+                  </div>
+                  <div class="field" style="margin-bottom:16px">
+                    <label>Password (min 8 characters) *</label>
+                    <input id="setup-password" type="password" minlength="8" required />
+                  </div>
+                  <button type="submit" class="button primary" style="width:100%">Create Manager & Continue</button>
+                </form>
+              </div>
+            ` : `
+              <div class="auth-card">
+                <h2>Welcome back</h2>
+                <p class="auth-subtitle">Sign in with your Stockwise account to access inventory, invoices, and reconciliation.</p>
+                <form id="login-form">
+                  <div class="field" style="margin-bottom:12px">
+                    <label>Username or Email *</label>
+                    <input id="login-identifier" autocomplete="username" placeholder="anirban or riya" required />
+                  </div>
+                  <div class="field" style="margin-bottom:16px">
+                    <label>Password *</label>
+                    <input id="login-password" type="password" autocomplete="current-password" placeholder="Enter password" required />
+                  </div>
+                  <button type="submit" class="button primary" style="width:100%">Sign In</button>
+                </form>
+              </div>
+            `}
+
+            <div class="auth-card" style="margin-top:14px">
+              <div class="subcat-label-row" style="margin-bottom:8px">
+                <strong style="font-size:13px">Server Connection</strong>
+                <span style="font-size:11px;color:var(--muted)">${isCapacitorNative() ? "Android Remote API" : "API Endpoint"}</span>
+              </div>
+              <div class="field" style="margin-bottom:10px">
+                <label>Backend Server URL (leave blank for same-origin web)</label>
+                <input id="auth-api-base" value="${esc(state.apiBaseUrl)}" placeholder="https://your-stockwise-api.run.app" />
+              </div>
+              <div style="display:flex;gap:8px">
+                <button type="button" class="button secondary" id="save-api-base-btn" style="flex:1">Save URL</button>
+                <button type="button" class="button secondary" id="test-api-base-btn" style="flex:1">Test Server</button>
+              </div>
+              ${state.connectionTestResult ? `
+                <div style="margin-top:10px;font-size:12px;color:${state.connectionTestResult.ok ? "var(--green-dark)" : "var(--danger)"};font-weight:600">
+                  ${esc(state.connectionTestResult.message)}
+                </div>
+              ` : ""}
+            </div>
+          </div>
+        </div>
         <div class="phone-home-indicator"></div>
       </div>
     </div>
@@ -373,6 +553,7 @@ function renderCurrentPage() {
     case "intake": return intakePage();
     case "selection": return selectionPage();
     case "reconciliation": return reconciliationPage();
+    case "account": return accountPage();
     default: return dashboardPage();
   }
 }
@@ -403,7 +584,7 @@ function dashboardPage() {
       <div class="stat-card">
         <span class="stat-label">Active categories</span>
         <strong class="stat-value">${categories}</strong>
-        <div class="stat-note">${state.role === "manager" ? "Manager visibility" : "Category visibility"}</div>
+        <div class="stat-note">${state.user.role === "manager" ? "Manager visibility" : esc(state.user.assignedCategory || "Category scope")}</div>
       </div>
     </div>
 
@@ -412,7 +593,7 @@ function dashboardPage() {
         <div class="eyebrow">Attention Required</div>
         <h2>Items Needing Reconciliation</h2>
       </div>
-      <button class="button secondary" data-page="selection">View all items →</button>
+      <button type="button" class="button secondary" data-page="selection">View all items →</button>
     </div>
 
     <div class="panel" style="padding:14px">
@@ -429,7 +610,7 @@ function mobileItemRow(item) {
           ${renderItemThumbnail(item)}
           <div style="min-width:0">
             <div class="item-name" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.description)}</div>
-            <div class="item-meta">${esc(item.category)} · ${esc(item.subcategory)} · ${esc(item.location)}</div>
+            <div class="item-meta">${esc(item.category)} · ${esc(item.subcategory)} · ${esc(item.location)}${item.packDimension ? ` · ${esc(item.packDimension)}` : ""}</div>
           </div>
         </div>
         <span class="badge ${item.status}">${item.status === "pending" ? "Pending" : "Reconciled"}</span>
@@ -437,9 +618,9 @@ function mobileItemRow(item) {
       <div class="mobile-card-body">
         <div>
           <span style="font-size:11px;color:var(--muted);font-weight:600">Stock:</span>
-          <strong style="font-size:14px;color:var(--ink)">${item.quantity} ${item.unit}</strong>
+          <strong style="font-size:14px;color:var(--ink);font-variant-numeric:tabular-nums">${item.quantity} ${esc(item.unit)}</strong>
         </div>
-        <button class="button ${item.status === "pending" ? "primary" : "secondary"}" style="min-height:34px;padding:5px 12px;font-size:12px" data-reconcile="${item.id}">
+        <button type="button" class="button ${item.status === "pending" ? "primary" : "secondary"}" style="min-height:36px;padding:5px 12px;font-size:12px" data-reconcile="${esc(item.id)}">
           ${item.status === "pending" ? "Reconcile →" : "View Invoice"}
         </button>
       </div>
@@ -449,6 +630,10 @@ function mobileItemRow(item) {
 
 function intakePage() {
   const draft = state.intakeDraft;
+  const isManager = state.user.role === "manager";
+  const categoryOptions = isManager
+    ? Object.keys(state.subcategories)
+    : [state.user.assignedCategory || state.intakeCategory];
   const activeSubs = state.subcategories[state.intakeCategory] || [];
 
   return `
@@ -461,20 +646,19 @@ function intakePage() {
         <span class="badge pending">Pending</span>
       </div>
 
-      <!-- AI Smart Intake Assistant Banner -->
       <div class="ai-smart-banner" style="margin-top:14px">
         <div class="ai-smart-header">
-          <strong>✨ AI Multimodal Intake Assistant</strong>
-          <span style="font-size:10px;background:#c2e8da;color:#0e5a47;padding:2px 6px;border-radius:4px;font-weight:700">Gemini 3.8 Flash</span>
+          <strong>AI Multimodal Intake Assistant</strong>
+          <span style="font-size:10px;background:#c2e8da;color:#0e5a47;padding:2px 6px;border-radius:4px;font-weight:700">Gemini</span>
         </div>
         <div style="font-size:11.5px;color:#28564b">
-          Speak in Bengali, Hindi, or English, or upload packaging photos to auto-populate all fields.
+          Speak in Bengali, Hindi, or English, or upload packaging photos to auto-populate fields.
         </div>
         <div class="ai-smart-actions">
-          <button type="button" class="button primary" id="ai-voice-all-btn" style="min-height:34px;padding:5px 11px;font-size:11.5px">
+          <button type="button" class="button primary" id="ai-voice-all-btn" style="min-height:36px;padding:5px 11px;font-size:11.5px">
             🎙️ Speak Full Intake (AI Fill)
           </button>
-          <button type="button" class="button secondary" id="trigger-camera-btn" style="min-height:34px;padding:5px 11px;font-size:11.5px">
+          <button type="button" class="button secondary" id="trigger-camera-btn" style="min-height:36px;padding:5px 11px;font-size:11.5px">
             📷 Camera / Gallery Scan
           </button>
         </div>
@@ -482,9 +666,9 @@ function intakePage() {
           <div class="voice-recording-banner">
             <div style="display:flex;align-items:center;gap:7px">
               <span class="recording-pulse-dot"></span>
-              <strong>Listening to full intake... (${state.recording.timer}s)</strong>
+              <strong>Listening to full intake... (<span id="voice-recording-timer">${state.recording.timer}</span>s)</strong>
             </div>
-            <button type="button" class="button primary" id="stop-voice-btn" style="min-height:28px;padding:2px 8px;font-size:11px;background:#dc2626">
+            <button type="button" class="button primary" id="stop-voice-btn" style="min-height:32px;padding:2px 8px;font-size:11px;background:#dc2626">
               ⏹ Done / Process
             </button>
           </div>
@@ -492,23 +676,22 @@ function intakePage() {
       </div>
 
       <form id="intake-form">
-        <!-- Image from Camera / Gallery Slot -->
-        <div class="section-title">📷 Product Image (Camera / Gallery)</div>
+        <div class="section-title">Product Image (Camera / Gallery)</div>
         <input type="file" id="intake-file-input" accept="image/*" style="display:none" />
-        
+
         <div class="image-upload-slot" id="upload-slot-area">
-          ${state.intakeImage ? `
+          ${state.intakeImage && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(state.intakeImage) ? `
             <div class="image-upload-preview">
-              <img src="${state.intakeImage}" alt="Captured item photo" />
+              <img src="${esc(state.intakeImage)}" alt="Captured item photo" referrerpolicy="no-referrer" />
             </div>
             <div class="image-upload-btn-row">
-              <button type="button" class="button primary" id="ai-analyze-img-btn" style="min-height:32px;padding:4px 10px;font-size:11.5px" ${state.aiAnalyzing ? "disabled" : ""}>
+              <button type="button" class="button primary" id="ai-analyze-img-btn" style="min-height:36px;padding:4px 10px;font-size:11.5px" ${state.aiAnalyzing ? "disabled" : ""}>
                 ${state.aiAnalyzing ? "⏳ Analyzing Image..." : "✨ AI Auto-Fill from Image"}
               </button>
-              <button type="button" class="button secondary" id="reselect-image-btn" style="min-height:32px;padding:4px 10px;font-size:11.5px">
+              <button type="button" class="button secondary" id="reselect-image-btn" style="min-height:36px;padding:4px 10px;font-size:11.5px">
                 Change Photo
               </button>
-              <button type="button" class="button danger" id="remove-image-btn" style="min-height:32px;padding:4px 10px;font-size:11.5px">
+              <button type="button" class="button danger" id="remove-image-btn" style="min-height:36px;padding:4px 10px;font-size:11.5px">
                 Remove
               </button>
             </div>
@@ -519,7 +702,7 @@ function intakePage() {
           `}
         </div>
 
-        <div class="section-title">▦ Item Details</div>
+        <div class="section-title">Item Details</div>
         <div class="form-grid">
           <div class="field">
             <label>Date Received *</label>
@@ -527,48 +710,42 @@ function intakePage() {
           </div>
           <div class="field">
             <label>Recorded By</label>
-            <input value="${state.role === "manager" ? "Anirban Mukherjee (Manager / Admin)" : "Riya Gardener (Category User)"}" disabled style="background:#f8faf9">
+            <input value="${esc(state.user.fullName)} (${isManager ? "Manager" : esc(state.user.assignedCategory || "Category User")})" disabled style="background:#f8faf9">
           </div>
 
-          <!-- Category Select -->
           <div class="field">
             <label>Category *</label>
-            <select name="category" id="intake-category-select" required>
-              <option value="Food & Beverage" ${state.intakeCategory === "Food & Beverage" ? "selected" : ""}>Food & Beverage</option>
-              <option value="Garden Supplies" ${state.intakeCategory === "Garden Supplies" ? "selected" : ""}>Garden Supplies</option>
-              <option value="Housekeeping" ${state.intakeCategory === "Housekeeping" ? "selected" : ""}>Housekeeping</option>
-              <option value="Maintenance" ${state.intakeCategory === "Maintenance" ? "selected" : ""}>Maintenance</option>
+            <select name="category" id="intake-category-select" required ${isManager ? "" : "disabled"}>
+              ${categoryOptions.map((cat) => `<option value="${esc(cat)}" ${state.intakeCategory === cat ? "selected" : ""}>${esc(cat)}</option>`).join("")}
             </select>
+            ${!isManager ? `<input type="hidden" name="category" value="${esc(state.intakeCategory)}" />` : ""}
           </div>
 
-          <!-- Subcategory Dropdown (Manager/Admin configurable) -->
           <div class="field">
             <div class="subcat-label-row">
               <label style="margin:0">Subcategory *</label>
-              ${state.role === "manager" ? `
+              ${isManager ? `
                 <button type="button" class="subcat-manage-btn" id="toggle-subcat-creator">
                   ${state.showSubcatCreator ? "✕ Close" : "⚙ + Add Subcategory"}
                 </button>
-              ` : `<small style="color:var(--muted);font-size:10px">Admin configured</small>`}
+              ` : `<small style="color:var(--muted);font-size:10px">Manager configured</small>`}
             </div>
             <select name="subcategory" id="intake-subcategory-select" required>
               ${activeSubs.map((sub) => `<option value="${esc(sub)}" ${state.intakeSubcategory === sub ? "selected" : ""}>${esc(sub)}</option>`).join("")}
             </select>
 
-            <!-- Inline Manager Subcategory Creator -->
-            ${state.showSubcatCreator && state.role === "manager" ? `
+            ${state.showSubcatCreator && isManager ? `
               <div class="subcat-creator-box">
-                <input id="new-subcat-input" placeholder="New subcategory name..." style="min-height:34px;padding:4px 8px;font-size:12px;flex:1" />
-                <button type="button" class="button primary" id="save-new-subcat-btn" style="min-height:34px;padding:4px 10px;font-size:12px">Save</button>
+                <input id="new-subcat-input" placeholder="New subcategory name..." style="min-height:36px;padding:4px 8px;font-size:12px;flex:1" />
+                <button type="button" class="button primary" id="save-new-subcat-btn" style="min-height:36px;padding:4px 10px;font-size:12px">Save</button>
               </div>
             ` : ""}
           </div>
 
-          <!-- Description / Product Name in full Unicode with Voice Transcription -->
           <div class="field full">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
-              <label style="margin:0">Description / Product Name (Supports Bengali, Hindi, English & Unicode) *</label>
-              <span style="font-size:10.5px;color:var(--green);font-weight:700">🌐 Multilingual Unicode</span>
+              <label style="margin:0">Description / Product Name *</label>
+              <span style="font-size:10.5px;color:var(--green);font-weight:700">Multilingual Unicode</span>
             </div>
             <div class="input-with-voice">
               <input name="description" id="intake-desc" value="${esc(draft.description)}" placeholder="e.g. বাসমতী চাল, Sunflower Oil, मसूर दाल" required>
@@ -580,23 +757,22 @@ function intakePage() {
               <div class="voice-recording-banner">
                 <div style="display:flex;align-items:center;gap:7px">
                   <span class="recording-pulse-dot"></span>
-                  <strong>Recording product name... (${state.recording.timer}s)</strong>
+                  <strong>Recording product name... (<span id="voice-recording-timer">${state.recording.timer}</span>s)</strong>
                 </div>
-                <button type="button" class="button primary" id="stop-voice-btn" style="min-height:28px;padding:2px 8px;font-size:11px;background:#dc2626">
+                <button type="button" class="button primary" id="stop-voice-btn" style="min-height:32px;padding:2px 8px;font-size:11px;background:#dc2626">
                   Stop & Transcribe
                 </button>
               </div>
             ` : ""}
             <div class="unicode-chips">
-              <span class="unicode-chip" data-fill="বাসমতী চাল (Basmati Rice)">🌾 বাসমতী চাল</span>
-              <span class="unicode-chip" data-fill="সূর্যমুখী তেল (Sunflower Oil)">🫗 সূর্যমুখী তেল</span>
-              <span class="unicode-chip" data-fill="मसूर दाल (Masoor Dal)">🌾 मसूर दाल</span>
-              <span class="unicode-chip" data-fill="দার্জিলিং চা (Darjeeling Tea)">🍵 দার্জিলিং চা</span>
-              <span class="unicode-chip" data-fill="हल्दी पाउडर (Turmeric Powder)">🟠 हल्दी पाउडर</span>
+              <span class="unicode-chip" data-fill="বাসমতী চাল (Basmati Rice)">বাসমতী চাল</span>
+              <span class="unicode-chip" data-fill="সূর্যমুখী তেল (Sunflower Oil)">সূর্যমুখী তেল</span>
+              <span class="unicode-chip" data-fill="मसूर दाल (Masoor Dal)">मसूर दाल</span>
+              <span class="unicode-chip" data-fill="দার্জিলিং চা (Darjeeling Tea)">দার্জিলিং চা</span>
+              <span class="unicode-chip" data-fill="हल्दी पाउडर (Turmeric Powder)">हल्दी पाउडर</span>
             </div>
           </div>
 
-          <!-- Quantity with Touch Stepper -->
           <div class="field">
             <label>Quantity *</label>
             <input name="quantity" id="intake-qty-input" type="number" min="0.1" step="0.1" value="${esc(draft.quantity)}" required>
@@ -608,7 +784,6 @@ function intakePage() {
             </div>
           </div>
 
-          <!-- Unit of Measure -->
           <div class="field">
             <label>Unit of Measure *</label>
             <select name="unit" id="intake-unit">
@@ -616,7 +791,6 @@ function intakePage() {
             </select>
           </div>
 
-          <!-- Warehouse Location -->
           <div class="field">
             <label>Warehouse Location *</label>
             <select name="location" id="intake-location">
@@ -624,17 +798,15 @@ function intakePage() {
             </select>
           </div>
 
-          <!-- Pack Dimension -->
           <div class="field">
             <label>Pack Dimension</label>
             <input name="pack" id="intake-pack" value="${esc(draft.pack)}" placeholder="e.g. 5x2kg Packets">
           </div>
 
-          <!-- Special Notes with Voice Transcription -->
           <div class="field full">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
               <label style="margin:0">Special Notes / Inspection Comments</label>
-              <button type="button" class="mic-btn" id="voice-notes-btn" style="position:static;transform:none;width:auto;height:26px;padding:2px 8px;font-size:11px" title="Voice record notes">
+              <button type="button" class="mic-btn" id="voice-notes-btn" style="position:static;transform:none;width:auto;height:30px;padding:2px 8px;font-size:11px" title="Voice record notes">
                 ${state.recording.active && state.recording.target === "notes" ? "⏹ Stop" : "🎙️ Dictate Notes"}
               </button>
             </div>
@@ -643,9 +815,9 @@ function intakePage() {
               <div class="voice-recording-banner">
                 <div style="display:flex;align-items:center;gap:7px">
                   <span class="recording-pulse-dot"></span>
-                  <strong>Recording notes... (${state.recording.timer}s)</strong>
+                  <strong>Recording notes... (<span id="voice-recording-timer">${state.recording.timer}</span>s)</strong>
                 </div>
-                <button type="button" class="button primary" id="stop-voice-btn" style="min-height:28px;padding:2px 8px;font-size:11px;background:#dc2626">
+                <button type="button" class="button primary" id="stop-voice-btn" style="min-height:32px;padding:2px 8px;font-size:11px;background:#dc2626">
                   Stop & Transcribe
                 </button>
               </div>
@@ -666,7 +838,13 @@ function selectionPage() {
   const items = visibleItems();
   const filtered = items.filter((item) => {
     const q = (state.searchQuery || "").toLowerCase();
-    const matchesQuery = !q || item.description?.toLowerCase().includes(q) || item.category?.toLowerCase().includes(q) || item.location?.toLowerCase().includes(q);
+    const matchesQuery =
+      !q ||
+      item.description?.toLowerCase().includes(q) ||
+      item.category?.toLowerCase().includes(q) ||
+      item.subcategory?.toLowerCase().includes(q) ||
+      item.location?.toLowerCase().includes(q) ||
+      item.notes?.toLowerCase().includes(q);
     const matchesStatus = state.statusFilter === "all" || item.status === state.statusFilter;
     return matchesQuery && matchesStatus;
   });
@@ -677,12 +855,12 @@ function selectionPage() {
         <div class="eyebrow">Inventory Queue</div>
         <h2>Select Item to Reconcile</h2>
       </div>
-      <button class="button primary" data-page="intake">＋ Add Item</button>
+      <button type="button" class="button primary" data-page="intake">＋ Add Item</button>
     </div>
 
     <div class="panel" style="padding:15px">
       <div class="filters" style="margin-bottom:14px">
-        <input class="search" id="item-search" placeholder="⌕ Search items, category, location (supports বাংলা/हिंदी)..." value="${esc(state.searchQuery)}">
+        <input class="search" id="item-search" placeholder="Search items, subcategory, location, notes..." value="${esc(state.searchQuery)}">
         <select id="status-filter" style="width:auto;min-width:140px">
           <option value="all" ${state.statusFilter === "all" ? "selected" : ""}>All Statuses</option>
           <option value="pending" ${state.statusFilter === "pending" ? "selected" : ""}>Pending Only</option>
@@ -699,23 +877,12 @@ function selectionPage() {
 
 function reconciliationPage() {
   const item = state.selectedItem;
-  if (!item) return selectionPage();
+  const d = state.reconcileDraft;
+  if (!item || !d) return selectionPage();
 
-  const unitPrice = 120.00;
-  const subtotal = unitPrice * (item.quantity || 1);
-  const discount = 50.00;
-  const tax = Number((subtotal * 0.18).toFixed(2));
-  const other = 30.00;
-  const total = subtotal - discount + tax + other;
-
-  if (!state.payments.length) {
-    state.payments = [
-      { date: "2026-09-16", method: "UPI", source: "Business Bank A/c", amount: Math.min(1000, total) }
-    ];
-  }
-
-  const paid = state.payments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
-  const outstanding = Math.max(0, total - paid);
+  const { total, paid, outstanding } = computeReconcileTotals();
+  const movements = state.selectedDetail?.movements || [];
+  const diff = round2(Number(d.verifiedQuantity || 0) - Number(item.quantity || 0));
 
   return `
     <div class="panel">
@@ -723,99 +890,295 @@ function reconciliationPage() {
         <div style="display:flex;align-items:center;gap:12px">
           ${renderItemThumbnail(item)}
           <div>
-            <h2>Reconcile ${esc(item.description)}</h2>
-            <p>${esc(item.category)} · ${esc(item.subcategory)} · Current Stock: ${item.quantity} ${item.unit}</p>
+            <h2>${d.hasExistingInvoice ? "Invoice & Audit:" : "Reconcile:"} ${esc(item.description)}</h2>
+            <p>${esc(item.category)} · ${esc(item.subcategory)} · Current Stock: <strong>${item.quantity} ${esc(item.unit)}</strong>${item.packDimension ? ` · ${esc(item.packDimension)}` : ""}</p>
           </div>
         </div>
-        <button class="button secondary" data-page="selection">← Back to Queue</button>
+        <button type="button" class="button secondary" data-page="selection">← Back to Queue</button>
       </div>
 
       <form id="reconcile-form" style="margin-top:14px">
-        <div class="section-title blue">▣ Supplier & Invoice Details</div>
+        <div class="section-title blue">Supplier & Invoice Details</div>
         <div class="form-grid">
           <div class="field">
             <label>Invoice Date *</label>
-            <input id="inv-date" type="date" value="2026-09-16" required>
+            <input id="inv-date" type="date" value="${esc(d.invoiceDate)}" required>
           </div>
           <div class="field">
             <label>Invoice Number *</label>
-            <input id="inv-number" value="INV-2026-${item.id.replace(/[^0-9]/g, "").slice(0, 4) || "0916"}" required>
+            <input id="inv-number" value="${esc(d.invoiceNumber)}" placeholder="e.g. INV-2026-1001" required>
           </div>
           <div class="field">
             <label>Supplier / Vendor *</label>
-            <select id="inv-supplier">
-              <option>Sharma Traders Pvt Ltd</option>
-              <option>Fresh Mart Wholesale</option>
-              <option>National Agro Supplies</option>
-            </select>
+            <input id="inv-supplier" list="supplier-presets" value="${esc(d.supplier)}" placeholder="Enter supplier name" required>
+            <datalist id="supplier-presets">
+              <option value="Sharma Traders Pvt Ltd"></option>
+              <option value="Fresh Mart Wholesale"></option>
+              <option value="National Agro Supplies"></option>
+            </datalist>
           </div>
           <div class="field">
             <label>Purchase Method *</label>
             <select id="inv-method">
-              <option>Local Market</option>
-              <option>Direct Supplier</option>
-              <option>Online Marketplace</option>
+              ${["Direct Supplier", "Local Market", "Online Marketplace", "Wholesale Distributor"].map(
+                (m) => `<option value="${esc(m)}" ${d.purchaseMethod === m ? "selected" : ""}>${esc(m)}</option>`
+              ).join("")}
             </select>
           </div>
         </div>
 
-        <div class="section-title amber">▤ Financial Details</div>
+        <div class="section-title amber">Financial Breakdown</div>
+        <div class="form-grid">
+          <div class="field">
+            <label>Unit Price (₹ / ${esc(item.unit)})</label>
+            <input id="rec-unit-price" type="number" min="0" step="0.01" value="${d.unitPrice === "" ? "" : esc(d.unitPrice)}" placeholder="Optional rate">
+          </div>
+          <div class="field">
+            <label>Subtotal (₹) *</label>
+            <input id="rec-subtotal" type="number" min="0" step="0.01" value="${esc(d.subtotal)}" required>
+          </div>
+          <div class="field">
+            <label>Discount (₹)</label>
+            <input id="rec-discount" type="number" min="0" step="0.01" value="${esc(d.discount)}">
+          </div>
+          <div class="field">
+            <label>Tax / GST (₹)</label>
+            <input id="rec-tax" type="number" min="0" step="0.01" value="${esc(d.taxAmount)}">
+          </div>
+          <div class="field full">
+            <label>Other Charges / Freight (₹)</label>
+            <input id="rec-other" type="number" min="0" step="0.01" value="${esc(d.otherCharges)}">
+          </div>
+        </div>
+
         <div class="financial-summary">
           <div class="money-card total">
             <small>Total Invoice Amount</small>
-            <strong>${money(total)}</strong>
+            <strong id="rec-summary-total">${money(total)}</strong>
           </div>
           <div class="money-card">
             <small>Total Paid</small>
-            <strong>${money(paid)}</strong>
+            <strong id="rec-summary-paid">${money(paid)}</strong>
           </div>
           <div class="money-card outstanding">
             <small>Outstanding Balance</small>
-            <strong>${money(outstanding)}</strong>
+            <strong id="rec-summary-outstanding" style="${outstanding < -0.01 ? "color:var(--danger)" : ""}">${money(outstanding)}</strong>
           </div>
         </div>
 
         <div class="section-title purple" style="justify-content:space-between">
-          <span>₹ Payment Details</span>
-          <button type="button" class="button secondary" style="min-height:30px;padding:3px 9px;font-size:11px" id="add-payment-btn">＋ Add Split Payment</button>
+          <span>Payment Details</span>
+          <button type="button" class="button secondary" style="min-height:36px;padding:4px 10px;font-size:11.5px" id="add-payment-btn">＋ Add Split Payment</button>
         </div>
-        <div class="payment-list">
-          ${state.payments.map((p, idx) => `
-            <div class="payment-row">
-              <span><strong>#${idx + 1}</strong> ${p.date}</span>
-              <span>${p.method}</span>
-              <span>${p.source}</span>
-              <strong style="color:var(--green-dark)">${money(p.amount)}</strong>
-              <button type="button" class="button danger" style="min-height:28px;padding:2px 7px;font-size:11px" data-remove-payment="${idx}">✕</button>
+        <div class="payment-list" id="payment-list-container">
+          ${state.payments.length === 0 ? `<div class="empty" style="padding:18px 10px">No payments added yet. Add a payment entry before marking as reconciled.</div>` : state.payments.map((p, idx) => `
+            <div class="payment-edit-card" data-payment-idx="${idx}">
+              <div class="payment-edit-head">
+                <span>Payment #${idx + 1}</span>
+                <button type="button" class="button danger" style="min-height:34px;padding:3px 9px;font-size:11px" data-remove-payment="${idx}">Remove</button>
+              </div>
+              <div class="form-grid">
+                <div class="field">
+                  <label>Date *</label>
+                  <input type="date" data-pay-field="paymentDate" data-idx="${idx}" value="${esc(p.paymentDate)}" required>
+                </div>
+                <div class="field">
+                  <label>Amount (₹) *</label>
+                  <input type="number" min="0.01" step="0.01" data-pay-field="amount" data-idx="${idx}" value="${esc(p.amount)}" required>
+                </div>
+                <div class="field">
+                  <label>Method *</label>
+                  <select data-pay-field="paymentMethod" data-idx="${idx}">
+                    ${["UPI", "NEFT", "Bank Transfer", "Cash", "Card", "Cheque"].map(
+                      (m) => `<option value="${esc(m)}" ${p.paymentMethod === m ? "selected" : ""}>${esc(m)}</option>`
+                    ).join("")}
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Source *</label>
+                  <input data-pay-field="paymentSource" data-idx="${idx}" value="${esc(p.paymentSource)}" placeholder="e.g. Business Bank A/c" required>
+                </div>
+                <div class="field full">
+                  <label>Transaction Reference</label>
+                  <input data-pay-field="transactionReference" data-idx="${idx}" value="${esc(p.transactionReference || "")}" placeholder="UTR / Receipt / Cheque #">
+                </div>
+              </div>
             </div>
           `).join("")}
         </div>
 
-        <div class="section-title">✓ Reconciliation Status & Stock Match</div>
+        <div class="section-title">Reconciliation Status & Stock Match</div>
         <div class="form-grid">
           <div class="field">
-            <label>Physical Quantity Verified *</label>
-            <input value="${item.quantity}" type="number" step="0.1" required>
+            <label>Physical Quantity Verified (${esc(item.unit)}) *</label>
+            <input id="rec-verified-qty" value="${esc(d.verifiedQuantity)}" type="number" min="0" step="0.01" required>
+            <div class="variance-note" id="rec-qty-variance">
+              ${Math.abs(diff) > 0.0001
+                ? `Variance vs recorded (${item.quantity} ${esc(item.unit)}): ${diff > 0 ? "+" : ""}${diff} ${esc(item.unit)} (logged automatically on save)`
+                : "Matches recorded intake quantity"}
+            </div>
           </div>
           <div class="field">
             <label>Update Status to *</label>
             <select id="reconcile-status">
-              <option value="reconciled" selected>Reconciled (Matched)</option>
-              <option value="pending">Pending Further Verification</option>
+              <option value="reconciled" ${d.status === "reconciled" ? "selected" : ""}>Reconciled (Matched & Paid)</option>
+              <option value="pending" ${d.status === "pending" ? "selected" : ""}>Pending Further Verification</option>
             </select>
           </div>
           <div class="field full">
-            <label>Reconciliation Notes (Optional)</label>
-            <textarea id="reconcile-notes" placeholder="Invoice matches physical stock intake. Quality approved."></textarea>
+            <label>Reconciliation Notes</label>
+            <textarea id="reconcile-notes" placeholder="Invoice match remarks, quality seal verification...">${esc(d.notes)}</textarea>
           </div>
         </div>
 
         <div class="form-actions">
           <button type="button" class="button secondary" data-page="selection" style="flex:1">Cancel</button>
-          <button type="submit" class="button primary" style="flex:2">Confirm & Save Reconciliation</button>
+          <button type="submit" class="button primary" style="flex:2">
+            ${d.hasExistingInvoice ? "Update Reconciliation" : "Confirm & Save Reconciliation"}
+          </button>
         </div>
       </form>
+
+      <div class="section-title blue" style="margin-top:26px">Stock Adjustment & Movement History</div>
+      <form id="stock-adjust-form" style="margin-bottom:14px">
+        <div class="form-grid">
+          <div class="field">
+            <label>Quantity Change (+/- ${esc(item.unit)}) *</label>
+            <input id="adj-delta" type="number" step="0.1" placeholder="e.g. -2 or +5" required>
+          </div>
+          <div class="field">
+            <label>Reason *</label>
+            <input id="adj-reason" placeholder="e.g. Spoilage, Audit count, Restock" required>
+          </div>
+        </div>
+        <div style="margin-top:10px;display:flex;justify-content:flex-end">
+          <button type="submit" class="button secondary">Record Stock Adjustment</button>
+        </div>
+      </form>
+
+      <div>
+        ${movements.length === 0 ? `<div class="empty" style="padding:14px">No stock movements recorded.</div>` : movements.map((m) => {
+          const delta = Number(m.quantityDelta ?? m.quantity_delta ?? 0);
+          return `
+            <div class="movement-row">
+              <div>
+                <strong>${esc(m.reason)}</strong>
+                <div style="font-size:11px;color:var(--muted)">${esc(m.createdAt || m.created_at || "")}${m.referenceId ? ` · Ref: ${esc(m.referenceId)}` : ""}</div>
+              </div>
+              <span class="movement-delta ${delta >= 0 ? "pos" : "neg"}">${delta >= 0 ? "+" : ""}${delta} ${esc(item.unit)}</span>
+            </div>
+          `;
+        }).join("")}
+      </div>
     </div>
+  `;
+}
+
+function accountPage() {
+  const isManager = state.user.role === "manager";
+  const categoryOptions = Object.keys(state.subcategories);
+
+  return `
+    <div class="panel" style="margin-bottom:16px">
+      <div class="detail-header">
+        <div>
+          <h2>${esc(state.user.fullName)}</h2>
+          <p>${esc(state.user.username)} · ${esc(state.user.email)} · ${isManager ? "Warehouse Manager" : `Category User (${esc(state.user.assignedCategory)})`}</p>
+        </div>
+        <button type="button" class="button danger" id="logout-btn">Sign Out</button>
+      </div>
+    </div>
+
+    <div class="panel" style="margin-bottom:16px">
+      <div class="subcat-label-row" style="margin-bottom:10px">
+        <strong style="font-size:15px">Remote API & Offline Sync Queue</strong>
+        <span style="font-size:11.5px;color:var(--muted)">${state.syncQueue.length} pending</span>
+      </div>
+      <div class="field" style="margin-bottom:10px">
+        <label>Remote Backend API URL (for Android APK / remote server)</label>
+        <input id="settings-api-base" value="${esc(state.apiBaseUrl)}" placeholder="https://your-stockwise-api.run.app (blank = same-origin)" />
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+        <button type="button" class="button secondary" id="settings-save-url-btn" style="flex:1">Save URL</button>
+        <button type="button" class="button secondary" id="settings-test-url-btn" style="flex:1">Test Connection</button>
+        <button type="button" class="button primary" id="settings-sync-now-btn" style="flex:1" ${state.syncing || state.syncQueue.length === 0 ? "disabled" : ""}>
+          ${state.syncing ? "Syncing..." : `Sync Queue (${state.syncQueue.length})`}
+        </button>
+      </div>
+      ${state.connectionTestResult ? `
+        <div style="margin-bottom:12px;font-size:12px;font-weight:600;color:${state.connectionTestResult.ok ? "var(--green-dark)" : "var(--danger)"}">
+          ${esc(state.connectionTestResult.message)}
+        </div>
+      ` : ""}
+
+      ${state.syncQueue.length === 0 ? `
+        <div style="font-size:12.5px;color:var(--muted)">All mutations are synced with the SQLite server.</div>
+      ` : state.syncQueue.map((q, idx) => `
+        <div class="queue-item-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <strong>${esc(q.label || q.type)}</strong>
+            <button type="button" class="button danger" style="min-height:30px;padding:2px 8px;font-size:11px" data-discard-queue="${idx}">Discard</button>
+          </div>
+          <div style="color:var(--muted);margin-top:3px">${esc(q.method)} ${esc(q.path)} · ${esc(q.createdAt)}</div>
+          ${q.lastError ? `<div style="color:var(--danger);margin-top:4px;font-weight:600">Error: ${esc(q.lastError)}</div>` : ""}
+        </div>
+      `).join("")}
+    </div>
+
+    ${isManager ? `
+      <div class="panel">
+        <h3 style="margin-bottom:12px">Team Accounts (Manager Only)</h3>
+        <div style="margin-bottom:16px">
+          ${state.usersList.map((u) => `
+            <div class="movement-row">
+              <div>
+                <strong>${esc(u.fullName)}</strong> (${esc(u.username)})
+                <div style="font-size:11px;color:var(--muted)">${esc(u.email)} · ${u.role === "manager" ? "Manager" : `Category: ${esc(u.assignedCategory || "-")}`}</div>
+              </div>
+              <span class="badge ${u.role === "manager" ? "reconciled" : "review"}">${u.role === "manager" ? "Manager" : "Category User"}</span>
+            </div>
+          `).join("")}
+        </div>
+
+        <h4 style="margin:0 0 10px;font-size:13.5px">Add New Team Member</h4>
+        <form id="create-user-form">
+          <div class="form-grid">
+            <div class="field">
+              <label>Full Name *</label>
+              <input id="new-user-fullname" required />
+            </div>
+            <div class="field">
+              <label>Username *</label>
+              <input id="new-user-username" minlength="3" required />
+            </div>
+            <div class="field">
+              <label>Email *</label>
+              <input id="new-user-email" type="email" required />
+            </div>
+            <div class="field">
+              <label>Password (min 8 chars) *</label>
+              <input id="new-user-password" type="password" minlength="8" required />
+            </div>
+            <div class="field">
+              <label>Role *</label>
+              <select id="new-user-role">
+                <option value="category_user">Category User</option>
+                <option value="manager">Manager</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Assigned Category</label>
+              <select id="new-user-category">
+                ${categoryOptions.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}
+              </select>
+            </div>
+          </div>
+          <div style="margin-top:12px;display:flex;justify-content:flex-end">
+            <button type="submit" class="button primary">Create Account</button>
+          </div>
+        </form>
+      </div>
+    ` : ""}
   `;
 }
 
@@ -871,12 +1234,14 @@ async function startVoiceRecording(targetField) {
     };
 
     mediaRecorder.start();
-    state.recording.intervalId = setInterval(() => {
-      syncIntakeDraftFromDom();
-      state.recording.timer += 1;
-      render();
-    }, 1000);
     render();
+    state.recording.intervalId = setInterval(() => {
+      state.recording.timer += 1;
+      const timerEl = document.querySelector("#voice-recording-timer");
+      if (timerEl) {
+        timerEl.textContent = String(state.recording.timer);
+      }
+    }, 1000);
   } catch (err) {
     console.error("Microphone access error:", err);
     showToast("Microphone access denied or unavailable");
@@ -897,13 +1262,17 @@ function stopVoiceRecording() {
 
 function applyAiIntakeFields(result) {
   if (result.description) state.intakeDraft.description = result.description;
-  if (result.category && state.subcategories[result.category]) {
+  if (
+    state.user?.role === "manager" &&
+    result.category &&
+    state.subcategories[result.category]
+  ) {
     state.intakeCategory = result.category;
   }
   if (result.subcategory) {
     const subs = state.subcategories[state.intakeCategory] || [];
-    if (!subs.includes(result.subcategory)) subs.push(result.subcategory);
-    state.intakeSubcategory = result.subcategory;
+    const match = subs.find((s) => s.toLowerCase() === String(result.subcategory).toLowerCase());
+    if (match) state.intakeSubcategory = match;
   }
   if (result.quantity) state.intakeDraft.quantity = result.quantity;
   if (result.unit) state.intakeDraft.unit = result.unit;
@@ -912,7 +1281,7 @@ function applyAiIntakeFields(result) {
 }
 
 async function processRecordedAudio(audioBlob, targetField) {
-  showToast("⏳ Transcribing audio...");
+  showToast("Transcribing audio...");
   try {
     const reader = new FileReader();
     reader.readAsDataURL(audioBlob);
@@ -925,7 +1294,7 @@ async function processRecordedAudio(audioBlob, targetField) {
             body: JSON.stringify({ audioData: base64Audio, mimeType: audioBlob.type })
           });
           applyAiIntakeFields(result);
-          showToast("✨ AI auto-populated intake fields from voice!");
+          showToast("AI auto-populated intake fields from voice");
           render();
         } else {
           const result = await api("/ai/transcribe-voice", {
@@ -937,7 +1306,7 @@ async function processRecordedAudio(audioBlob, targetField) {
           } else if (targetField === "notes") {
             state.intakeDraft.notes = result.text || "";
           }
-          showToast("✓ Voice transcribed");
+          showToast("Voice transcribed");
           render();
         }
       } catch (innerErr) {
@@ -949,13 +1318,12 @@ async function processRecordedAudio(audioBlob, targetField) {
   }
 }
 
-// AI Image Scanner
 async function analyzeUploadedImage() {
   if (!state.intakeImage) return;
   syncIntakeDraftFromDom();
   state.aiAnalyzing = true;
   render();
-  showToast("🔍 AI analyzing product packaging/label...");
+  showToast("AI analyzing product packaging/label...");
 
   try {
     const result = await api("/ai/analyze-image", {
@@ -963,7 +1331,7 @@ async function analyzeUploadedImage() {
       body: JSON.stringify({ imageData: state.intakeImage, mimeType: "image/jpeg" })
     });
     applyAiIntakeFields(result);
-    showToast("✨ AI auto-filled fields from image!");
+    showToast("AI auto-filled fields from image");
   } catch (err) {
     showError(err);
   } finally {
@@ -972,7 +1340,202 @@ async function analyzeUploadedImage() {
   }
 }
 
+async function openReconciliationForItem(itemId) {
+  const found = state.items.find((item) => item.id === itemId);
+  if (!found) return;
+  state.selectedItem = found;
+
+  try {
+    const detail = await api(`/items/${encodeURIComponent(itemId)}`);
+    state.selectedDetail = detail;
+    const item = detail.item;
+    state.selectedItem = item;
+    const inv = detail.invoice;
+
+    if (inv) {
+      state.reconcileDraft = {
+        hasExistingInvoice: true,
+        invoiceNumber: inv.invoiceNumber || inv.invoice_number || "",
+        invoiceDate: inv.invoiceDate || inv.invoice_date || todayDate(),
+        supplier: inv.supplier || "",
+        purchaseMethod: inv.purchaseMethod || inv.purchase_method || "Direct Supplier",
+        unitPrice: inv.unitPrice ?? inv.unit_price ?? "",
+        subtotal: Number(inv.subtotal ?? inv.totalAmount ?? inv.total_amount ?? 0),
+        discount: Number(inv.discount ?? 0),
+        taxAmount: Number(inv.taxAmount ?? inv.tax_amount ?? 0),
+        otherCharges: Number(inv.otherCharges ?? inv.other_charges ?? 0),
+        verifiedQuantity: Number(inv.verifiedQuantity ?? inv.verified_quantity ?? item.quantity),
+        notes: inv.notes || "",
+        status: item.status || "reconciled"
+      };
+      state.payments = (detail.payments || []).map((p) => ({
+        paymentDate: p.paymentDate || p.payment_date || todayDate(),
+        paymentMethod: p.paymentMethod || p.payment_method || "UPI",
+        paymentSource: p.paymentSource || p.payment_source || "Business Bank A/c",
+        amount: Number(p.amount || 0),
+        transactionReference: p.transactionReference || p.transaction_reference || ""
+      }));
+    } else {
+      state.reconcileDraft = {
+        hasExistingInvoice: false,
+        invoiceNumber: "",
+        invoiceDate: todayDate(),
+        supplier: "",
+        purchaseMethod: "Direct Supplier",
+        unitPrice: "",
+        subtotal: 0,
+        discount: 0,
+        taxAmount: 0,
+        otherCharges: 0,
+        verifiedQuantity: Number(item.quantity || 0),
+        notes: "",
+        status: "reconciled"
+      };
+      state.payments = [];
+    }
+
+    state.page = "reconciliation";
+    render();
+  } catch (err) {
+    showError(err);
+  }
+}
+
+async function testServerConnection(inputSelector) {
+  const input = document.querySelector(inputSelector);
+  try {
+    const normalized = normalizeApiBase(input?.value || "");
+    state.apiBaseUrl = normalized;
+    localStorage.setItem(STORAGE_KEYS.apiBase, normalized);
+    const res = await safeFetch(getHealthUrl());
+    const data = await res.json();
+    if (!res.ok || !data?.ok) {
+      throw new Error(data?.error || `Server returned HTTP ${res.status}`);
+    }
+    state.connectionTestResult = { ok: true, message: `Connected (${data.database || "sqlite"})` };
+    await bootstrapAuthState();
+  } catch (err) {
+    state.connectionTestResult = { ok: false, message: err.message || "Connection failed" };
+    render();
+  }
+}
+
+function saveServerBaseUrl(inputSelector) {
+  const input = document.querySelector(inputSelector);
+  try {
+    const normalized = normalizeApiBase(input?.value || "");
+    state.apiBaseUrl = normalized;
+    localStorage.setItem(STORAGE_KEYS.apiBase, normalized);
+    state.connectionTestResult = { ok: true, message: normalized ? `Saved: ${normalized}` : "Using same-origin server" };
+    render();
+    showToast("Server URL saved");
+  } catch (err) {
+    showError(err);
+  }
+}
+
 function bindEvents() {
+  // Auth / Setup Forms
+  document.querySelector("#setup-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const payload = {
+        fullName: document.querySelector("#setup-fullname").value.trim(),
+        username: document.querySelector("#setup-username").value.trim(),
+        email: document.querySelector("#setup-email").value.trim(),
+        password: document.querySelector("#setup-password").value
+      };
+      const res = await api("/auth/setup", { method: "POST", body: JSON.stringify(payload) });
+      state.authToken = res.token;
+      state.user = res.user;
+      state.setupRequired = false;
+      state.page = "dashboard";
+      await refreshAppData();
+      render();
+      showToast(`Welcome, ${res.user.fullName}`);
+    } catch (err) {
+      showError(err);
+    }
+  });
+
+  document.querySelector("#login-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const identifier = document.querySelector("#login-identifier").value.trim();
+      const password = document.querySelector("#login-password").value;
+      const res = await api("/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ identifier, password })
+      });
+      state.authToken = res.token;
+      state.user = res.user;
+      state.page = "dashboard";
+      await refreshAppData();
+      render();
+      if (state.syncQueue.length > 0) {
+        flushSyncQueue().catch(() => {});
+      }
+      showToast(`Signed in as ${res.user.fullName}`);
+    } catch (err) {
+      showError(err);
+    }
+  });
+
+  document.querySelector("#save-api-base-btn")?.addEventListener("click", () => saveServerBaseUrl("#auth-api-base"));
+  document.querySelector("#test-api-base-btn")?.addEventListener("click", () => testServerConnection("#auth-api-base"));
+  document.querySelector("#settings-save-url-btn")?.addEventListener("click", () => saveServerBaseUrl("#settings-api-base"));
+  document.querySelector("#settings-test-url-btn")?.addEventListener("click", () => testServerConnection("#settings-api-base"));
+  document.querySelector("#settings-sync-now-btn")?.addEventListener("click", flushSyncQueue);
+  document.querySelector("#banner-sync-btn")?.addEventListener("click", flushSyncQueue);
+
+  document.querySelectorAll("[data-discard-queue]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.discardQueue);
+      state.syncQueue.splice(idx, 1);
+      saveSyncQueue();
+      render();
+    });
+  });
+
+  document.querySelector("#logout-btn")?.addEventListener("click", async () => {
+    try {
+      await api("/auth/logout", { method: "POST" }).catch(() => {});
+    } finally {
+      state.authToken = null;
+      state.user = null;
+      state.items = [];
+      state.usersList = [];
+      state.selectedItem = null;
+      state.selectedDetail = null;
+      state.reconcileDraft = null;
+      state.page = "dashboard";
+      render();
+      showToast("Signed out");
+    }
+  });
+
+  document.querySelector("#create-user-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const role = document.querySelector("#new-user-role").value;
+      const payload = {
+        fullName: document.querySelector("#new-user-fullname").value.trim(),
+        username: document.querySelector("#new-user-username").value.trim(),
+        email: document.querySelector("#new-user-email").value.trim(),
+        password: document.querySelector("#new-user-password").value,
+        role,
+        assignedCategory: role === "category_user" ? document.querySelector("#new-user-category").value : null
+      };
+      await api("/users", { method: "POST", body: JSON.stringify(payload) });
+      state.usersList = await api("/users");
+      render();
+      showToast(`Created account ${payload.username}`);
+    } catch (err) {
+      showError(err);
+    }
+  });
+
+  // Navigation
   document.querySelectorAll("[data-page]").forEach((btn) => {
     btn.addEventListener("click", () => {
       syncIntakeDraftFromDom();
@@ -982,31 +1545,15 @@ function bindEvents() {
   });
 
   document.querySelectorAll("[data-reconcile]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const found = state.items.find((item) => item.id === btn.dataset.reconcile);
-      if (found) {
-        state.selectedItem = found;
-        state.payments = [];
-        state.page = "reconciliation";
-        render();
-      }
-    });
+    btn.addEventListener("click", () => openReconciliationForItem(btn.dataset.reconcile));
   });
 
-  document.querySelector("#role-select")?.addEventListener("change", (e) => {
-    syncIntakeDraftFromDom();
-    state.role = e.target.value;
-    localStorage.setItem("stockwise-role", state.role);
-    render();
-  });
-
-  // Sync draft on input edits so re-renders preserve user entries
+  // Intake bindings
   ["#intake-date", "#intake-desc", "#intake-qty-input", "#intake-unit", "#intake-location", "#intake-pack", "#intake-notes", "#intake-subcategory-select"].forEach((sel) => {
     document.querySelector(sel)?.addEventListener("input", syncIntakeDraftFromDom);
     document.querySelector(sel)?.addEventListener("change", syncIntakeDraftFromDom);
   });
 
-  // Steppers
   document.querySelectorAll("[data-step]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const input = document.querySelector("#intake-qty-input");
@@ -1020,19 +1567,14 @@ function bindEvents() {
     });
   });
 
-  // Category select change -> update subcategory options
-  const catSelect = document.querySelector("#intake-category-select");
-  if (catSelect) {
-    catSelect.addEventListener("change", (e) => {
-      syncIntakeDraftFromDom();
-      state.intakeCategory = e.target.value;
-      const subs = state.subcategories[state.intakeCategory] || [];
-      state.intakeSubcategory = subs[0] || "";
-      render();
-    });
-  }
+  document.querySelector("#intake-category-select")?.addEventListener("change", (e) => {
+    syncIntakeDraftFromDom();
+    state.intakeCategory = e.target.value;
+    const subs = state.subcategories[state.intakeCategory] || [];
+    state.intakeSubcategory = subs[0] || "";
+    render();
+  });
 
-  // Manager subcategory toggle & creation
   document.querySelector("#toggle-subcat-creator")?.addEventListener("click", () => {
     syncIntakeDraftFromDom();
     state.showSubcatCreator = !state.showSubcatCreator;
@@ -1045,33 +1587,44 @@ function bindEvents() {
     const name = (input?.value || "").trim();
     if (!name) return showToast("Enter subcategory name");
 
+    const payload = { category: state.intakeCategory, subcategory: name };
     try {
-      await api("/subcategories", {
-        method: "POST",
-        body: JSON.stringify({ category: state.intakeCategory, subcategory: name })
-      });
-      if (!state.subcategories[state.intakeCategory].includes(name)) {
-        state.subcategories[state.intakeCategory].push(name);
-      }
+      await api("/subcategories", { method: "POST", body: JSON.stringify(payload) });
+      await refreshAppData();
       state.intakeSubcategory = name;
       state.showSubcatCreator = false;
       render();
       showToast(`Added subcategory "${name}"`);
     } catch (err) {
+      if (err.isNetworkError) {
+        queueOfflineMutation({
+          type: "create_subcategory",
+          method: "POST",
+          path: "/subcategories",
+          body: payload,
+          label: `Subcategory: ${name}`
+        });
+        if (!state.subcategories[state.intakeCategory]) state.subcategories[state.intakeCategory] = [];
+        if (!state.subcategories[state.intakeCategory].includes(name)) {
+          state.subcategories[state.intakeCategory].push(name);
+        }
+        state.intakeSubcategory = name;
+        state.showSubcatCreator = false;
+        render();
+        showToast("Offline: queued subcategory for sync");
+        return;
+      }
       showError(err);
     }
   });
 
-  // Image Upload & Camera Capture handlers
   const fileInput = document.querySelector("#intake-file-input");
   const uploadArea = document.querySelector("#upload-slot-area");
-  const triggerCameraBtn = document.querySelector("#trigger-camera-btn");
-
   const openFilePicker = () => fileInput?.click();
   if (uploadArea && !state.intakeImage) {
     uploadArea.addEventListener("click", openFilePicker);
   }
-  triggerCameraBtn?.addEventListener("click", openFilePicker);
+  document.querySelector("#trigger-camera-btn")?.addEventListener("click", openFilePicker);
   document.querySelector("#reselect-image-btn")?.addEventListener("click", openFilePicker);
 
   fileInput?.addEventListener("change", async (e) => {
@@ -1096,7 +1649,6 @@ function bindEvents() {
 
   document.querySelector("#ai-analyze-img-btn")?.addEventListener("click", analyzeUploadedImage);
 
-  // Unicode chip quick-fills
   document.querySelectorAll(".unicode-chip").forEach((chip) => {
     chip.addEventListener("click", () => {
       const input = document.querySelector("#intake-desc");
@@ -1108,150 +1660,250 @@ function bindEvents() {
     });
   });
 
-  // Voice Recording handlers
   document.querySelector("#voice-desc-btn")?.addEventListener("click", () => {
     if (state.recording.active) stopVoiceRecording();
     else startVoiceRecording("description");
   });
-
   document.querySelector("#voice-notes-btn")?.addEventListener("click", () => {
     if (state.recording.active) stopVoiceRecording();
     else startVoiceRecording("notes");
   });
-
   document.querySelector("#ai-voice-all-btn")?.addEventListener("click", () => {
     if (state.recording.active) stopVoiceRecording();
     else startVoiceRecording("whole_intake");
   });
-
   document.querySelectorAll("#stop-voice-btn").forEach((btn) => {
     btn.addEventListener("click", stopVoiceRecording);
   });
 
   // Search & Filter
-  const searchInput = document.querySelector("#item-search");
-  if (searchInput) {
-    searchInput.addEventListener("input", (e) => {
-      state.searchQuery = e.target.value;
-      const listContainer = document.querySelector("#item-list-container");
-      if (listContainer) {
-        const items = visibleItems();
-        const filtered = items.filter((item) => {
-          const q = (state.searchQuery || "").toLowerCase();
-          const matchesQuery = !q || item.description?.toLowerCase().includes(q) || item.category?.toLowerCase().includes(q) || item.location?.toLowerCase().includes(q);
-          const matchesStatus = state.statusFilter === "all" || item.status === state.statusFilter;
-          return matchesQuery && matchesStatus;
-        });
-        listContainer.innerHTML = filtered.length ? filtered.map(mobileItemRow).join("") : '<div class="empty">No inventory items match your search.</div>';
-        listContainer.querySelectorAll("[data-reconcile]").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            const found = state.items.find((item) => item.id === btn.dataset.reconcile);
-            if (found) {
-              state.selectedItem = found;
-              state.payments = [];
-              state.page = "reconciliation";
-              render();
-            }
-          });
-        });
-      }
-    });
-  }
-
-  const statusFilterSelect = document.querySelector("#status-filter");
-  if (statusFilterSelect) {
-    statusFilterSelect.addEventListener("change", (e) => {
-      state.statusFilter = e.target.value;
-      render();
-    });
-  }
-
-  // Intake Form Submit
-  document.querySelector("#intake-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    try {
-      const data = Object.fromEntries(new FormData(e.target));
-      const payload = {
-        description: data.description,
-        category: data.category,
-        subcategory: data.subcategory,
-        quantity: Number(data.quantity),
-        unit: data.unit,
-        location: data.location,
-        enteredAt: data.entered,
-        image: state.intakeImage || null,
-        notes: data.notes || null,
-        createdBy: state.role === "manager" ? "usr_manager" : "usr_category_user"
-      };
-      const created = await api("/items", { method: "POST", body: JSON.stringify(payload) });
-      state.items.unshift(created);
-      state.intakeImage = null;
-      state.intakeDraft = getDefaultDraft();
-      state.page = "selection";
-      render();
-      showToast("Inventory item saved to warehouse");
-    } catch (err) {
-      showError(err);
-    }
-  });
-
-  // Reconcile Form Submit
-  document.querySelector("#reconcile-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    if (!state.selectedItem) return;
-    try {
-      const status = document.querySelector("#reconcile-status").value;
-      const invDate = document.querySelector("#inv-date")?.value || "2026-09-16";
-      const invNumber = document.querySelector("#inv-number")?.value || "INV-001";
-      const supplier = document.querySelector("#inv-supplier")?.value || "Sharma Traders";
-      const method = document.querySelector("#inv-method")?.value || "Local Market";
-      const notes = document.querySelector("#reconcile-notes")?.value || "";
-
-      await api(`/items/${state.selectedItem.id}/reconciliation`, {
-        method: "POST",
-        body: JSON.stringify({
-          invoiceNumber: invNumber,
-          invoiceDate: invDate,
-          supplier,
-          purchaseMethod: method,
-          totalAmount: 1400,
-          notes,
-          status,
-          payments: state.payments.map((p) => ({
-            paymentDate: p.date,
-            paymentMethod: p.method,
-            paymentSource: p.source,
-            amount: p.amount
-          }))
-        })
+  document.querySelector("#item-search")?.addEventListener("input", (e) => {
+    state.searchQuery = e.target.value;
+    const listContainer = document.querySelector("#item-list-container");
+    if (listContainer) {
+      const q = (state.searchQuery || "").toLowerCase();
+      const filtered = visibleItems().filter((item) => {
+        const matchesQuery =
+          !q ||
+          item.description?.toLowerCase().includes(q) ||
+          item.category?.toLowerCase().includes(q) ||
+          item.subcategory?.toLowerCase().includes(q) ||
+          item.location?.toLowerCase().includes(q) ||
+          item.notes?.toLowerCase().includes(q);
+        const matchesStatus = state.statusFilter === "all" || item.status === state.statusFilter;
+        return matchesQuery && matchesStatus;
       });
-
-      state.selectedItem.status = status;
-      state.page = "selection";
-      render();
-      showToast(status === "reconciled" ? "Reconciliation completed" : "Saved as pending verification");
-    } catch (err) {
-      showError(err);
+      listContainer.innerHTML = filtered.length ? filtered.map(mobileItemRow).join("") : '<div class="empty">No inventory items match your search.</div>';
+      listContainer.querySelectorAll("[data-reconcile]").forEach((btn) => {
+        btn.addEventListener("click", () => openReconciliationForItem(btn.dataset.reconcile));
+      });
     }
   });
 
-  document.querySelector("#add-payment-btn")?.addEventListener("click", () => {
-    state.payments.push({
-      date: "2026-09-16",
-      method: state.payments.length ? "Cash" : "UPI",
-      source: state.payments.length ? "Petty Cash" : "Business Bank A/c",
-      amount: 200
-    });
+  document.querySelector("#status-filter")?.addEventListener("change", (e) => {
+    state.statusFilter = e.target.value;
     render();
   });
 
-  document.querySelectorAll("[data-remove-payment]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const idx = Number(btn.dataset.removePayment);
-      state.payments.splice(idx, 1);
+  // Intake Form Submit (with offline sync queue fallback on network outage)
+  document.querySelector("#intake-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(e.target));
+    const payload = {
+      description: data.description,
+      category: data.category || state.intakeCategory,
+      subcategory: data.subcategory,
+      quantity: Number(data.quantity),
+      unit: data.unit,
+      location: data.location,
+      packDimension: data.pack ? data.pack.trim() : null,
+      enteredAt: data.entered,
+      image: state.intakeImage || null,
+      notes: data.notes ? data.notes.trim() : null
+    };
+
+    try {
+      const created = await api("/items", { method: "POST", body: JSON.stringify(payload) });
+      state.items.unshift(created);
+      writeJsonStorage(STORAGE_KEYS.cachedItems, state.items);
+      state.intakeImage = null;
+      state.intakeDraft = getDefaultDraft(state.intakeCategory);
+      state.page = "selection";
+      render();
+      showToast("Inventory item saved");
+    } catch (err) {
+      if (err.isNetworkError) {
+        queueOfflineMutation({
+          type: "create_item",
+          method: "POST",
+          path: "/items",
+          body: payload,
+          label: `Intake: ${payload.description}`
+        });
+        state.intakeImage = null;
+        state.intakeDraft = getDefaultDraft(state.intakeCategory);
+        state.page = "account";
+        render();
+        showToast("Offline: intake queued for server sync");
+        return;
+      }
+      showError(err);
+    }
+  });
+
+  // Reconciliation live inputs (in-place DOM total calculation, no focus loss)
+  if (state.page === "reconciliation" && state.reconcileDraft) {
+    const syncRecField = (id, key, isNumber = false) => {
+      const el = document.querySelector(id);
+      if (!el) return;
+      const handler = () => {
+        if (!state.reconcileDraft) return;
+        state.reconcileDraft[key] = isNumber ? (el.value === "" ? "" : Number(el.value)) : el.value;
+        if ((key === "unitPrice" || key === "verifiedQuantity") && state.reconcileDraft.unitPrice !== "" && state.reconcileDraft.unitPrice !== null) {
+          const qty = Number(state.reconcileDraft.verifiedQuantity || 0);
+          const rate = Number(state.reconcileDraft.unitPrice || 0);
+          const computedSub = round2(qty * rate);
+          state.reconcileDraft.subtotal = computedSub;
+          const subEl = document.querySelector("#rec-subtotal");
+          if (subEl) subEl.value = computedSub;
+        }
+        updateReconcileSummaryDom();
+      };
+      el.addEventListener("input", handler);
+      el.addEventListener("change", handler);
+    };
+
+    syncRecField("#inv-date", "invoiceDate");
+    syncRecField("#inv-number", "invoiceNumber");
+    syncRecField("#inv-supplier", "supplier");
+    syncRecField("#inv-method", "purchaseMethod");
+    syncRecField("#rec-unit-price", "unitPrice", true);
+    syncRecField("#rec-subtotal", "subtotal", true);
+    syncRecField("#rec-discount", "discount", true);
+    syncRecField("#rec-tax", "taxAmount", true);
+    syncRecField("#rec-other", "otherCharges", true);
+    syncRecField("#rec-verified-qty", "verifiedQuantity", true);
+    syncRecField("#reconcile-status", "status");
+    syncRecField("#reconcile-notes", "notes");
+
+    document.querySelectorAll("[data-pay-field]").forEach((el) => {
+      const updatePayment = () => {
+        const idx = Number(el.dataset.idx);
+        const field = el.dataset.payField;
+        if (!state.payments[idx]) return;
+        state.payments[idx][field] = field === "amount" ? Number(el.value || 0) : el.value;
+        updateReconcileSummaryDom();
+      };
+      el.addEventListener("input", updatePayment);
+      el.addEventListener("change", updatePayment);
+    });
+
+    document.querySelector("#add-payment-btn")?.addEventListener("click", () => {
+      const { outstanding } = computeReconcileTotals();
+      state.payments.push({
+        paymentDate: todayDate(),
+        paymentMethod: state.payments.length ? "Cash" : "UPI",
+        paymentSource: state.payments.length ? "Petty Cash" : "Business Bank A/c",
+        amount: outstanding > 0 ? outstanding : 0,
+        transactionReference: ""
+      });
       render();
     });
-  });
+
+    document.querySelectorAll("[data-remove-payment]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.payments.splice(Number(btn.dataset.removePayment), 1);
+        render();
+      });
+    });
+
+    document.querySelector("#reconcile-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state.selectedItem || !state.reconcileDraft) return;
+      const d = state.reconcileDraft;
+      const { total } = computeReconcileTotals();
+
+      const payload = {
+        invoiceNumber: String(d.invoiceNumber || "").trim(),
+        invoiceDate: d.invoiceDate,
+        supplier: String(d.supplier || "").trim(),
+        purchaseMethod: d.purchaseMethod,
+        unitPrice: d.unitPrice === "" || d.unitPrice === null ? null : Number(d.unitPrice),
+        subtotal: Number(d.subtotal || 0),
+        discount: Number(d.discount || 0),
+        taxAmount: Number(d.taxAmount || 0),
+        otherCharges: Number(d.otherCharges || 0),
+        totalAmount: total,
+        verifiedQuantity: Number(d.verifiedQuantity),
+        notes: d.notes ? String(d.notes).trim() : null,
+        status: d.status,
+        payments: state.payments.map((p) => ({
+          paymentDate: p.paymentDate,
+          paymentMethod: p.paymentMethod,
+          paymentSource: String(p.paymentSource || "").trim(),
+          amount: Number(p.amount),
+          transactionReference: p.transactionReference ? String(p.transactionReference).trim() : null
+        }))
+      };
+
+      const method = d.hasExistingInvoice ? "PUT" : "POST";
+      const path = `/items/${encodeURIComponent(state.selectedItem.id)}/reconciliation`;
+
+      try {
+        const res = await api(path, { method, body: JSON.stringify(payload) });
+        await refreshAppData();
+        state.selectedDetail = null;
+        state.reconcileDraft = null;
+        state.page = "selection";
+        render();
+        showToast(res.status === "reconciled" ? "Reconciliation completed" : "Invoice saved as pending");
+      } catch (err) {
+        if (err.isNetworkError) {
+          queueOfflineMutation({
+            type: "reconcile_item",
+            method,
+            path,
+            body: payload,
+            label: `Reconcile ${state.selectedItem.description} (${payload.invoiceNumber})`
+          });
+          state.page = "account";
+          render();
+          showToast("Offline: reconciliation queued for sync");
+          return;
+        }
+        showError(err);
+      }
+    });
+
+    document.querySelector("#stock-adjust-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state.selectedItem) return;
+      const delta = Number(document.querySelector("#adj-delta").value);
+      const reason = document.querySelector("#adj-reason").value.trim();
+      const path = `/items/${encodeURIComponent(state.selectedItem.id)}/adjustments`;
+
+      try {
+        await api(path, { method: "POST", body: JSON.stringify({ quantityDelta: delta, reason }) });
+        await refreshAppData();
+        await openReconciliationForItem(state.selectedItem.id);
+        showToast("Stock adjustment recorded");
+      } catch (err) {
+        if (err.isNetworkError) {
+          queueOfflineMutation({
+            type: "adjust_stock",
+            method: "POST",
+            path,
+            body: { quantityDelta: delta, reason },
+            label: `Stock adjustment (${delta})`
+          });
+          render();
+          showToast("Offline: adjustment queued for sync");
+          return;
+        }
+        showError(err);
+      }
+    });
+  }
 }
 
 function showToast(message) {
@@ -1259,19 +1911,29 @@ function showToast(message) {
   if (!toast) return;
   toast.textContent = message;
   toast.classList.add("show");
-  setTimeout(() => toast.classList.remove("show"), 3000);
+  setTimeout(() => toast.classList.remove("show"), 3200);
 }
 
-// Initial Data Fetch
-Promise.all([
-  api("/items"),
-  api("/subcategories").catch(() => null)
-]).then(([items, subs]) => {
-  state.items = items;
-  if (subs) state.subcategories = subs;
-  render();
-}).catch((err) => {
-  console.error("Initial load error:", err);
-  render();
-  showToast("API connection error. Ensure server is active.");
-});
+async function bootstrapAuthState() {
+  loadSyncQueue();
+  try {
+    const status = await api("/auth/status");
+    state.setupRequired = Boolean(status.setupRequired);
+    state.authChecked = true;
+    render();
+  } catch (err) {
+    state.authChecked = true;
+    render();
+    showToast(err.message || "Unable to connect to Stockwise server");
+  }
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("online", () => {
+    if (state.authToken && state.syncQueue.length > 0) {
+      flushSyncQueue().catch(() => {});
+    }
+  });
+}
+
+bootstrapAuthState();

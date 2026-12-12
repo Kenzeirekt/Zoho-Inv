@@ -12,6 +12,6 @@
     "build:frontend": "npm run build --workspace @stockwise/web",
     "dev": "npm run build && node apps/api/src/server.js",
     "start": "node apps/api/src/server.js",
-    "test": "node apps/api/src/server.js"
+    "test": "node --test apps/api/test/api.test.js"
   }
 }

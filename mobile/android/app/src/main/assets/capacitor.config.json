@@ -1,20 +1,20 @@
 {
-  "appId": "com.stockwise.inventory",
-  "appName": "Stockwise",
-  "webDir": "../apps/web/dist",
-  "bundledWebRuntime": false,
-  "server": {
-    "androidScheme": "https",
-    "cleartext": true
-  },
-  "plugins": {
-    "StatusBar": {
-      "overlaysWebView": false,
-      "style": "DARK",
-      "backgroundColor": "#0d5f4c"
-    },
-    "Camera": {
-      "presentationStyle": "fullscreen"
-    }
-  }
+	"appId": "com.stockwise.inventory",
+	"appName": "Stockwise",
+	"webDir": "../apps/web/dist",
+	"bundledWebRuntime": false,
+	"server": {
+		"androidScheme": "https",
+		"cleartext": true
+	},
+	"plugins": {
+		"StatusBar": {
+			"overlaysWebView": false,
+			"style": "DARK",
+			"backgroundColor": "#0d5f4c"
+		},
+		"Camera": {
+			"presentationStyle": "fullscreen"
+		}
+	}
 }

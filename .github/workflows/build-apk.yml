@@ -22,13 +22,16 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Install Dependencies
         run: npm ci || npm install
+
+      - name: Run API Integration Tests
+        run: npm test
 
       - name: Build Web Application Bundle
         run: npm run build
