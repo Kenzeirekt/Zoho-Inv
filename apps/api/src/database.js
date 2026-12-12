@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,12 +10,7 @@ export const dbPath = process.env.DB_PATH
   ? resolve(process.env.DB_PATH)
   : resolve(__dirname, "../data/stockwise.db");
 
-mkdirSync(dirname(dbPath), { recursive: true });
-
-const rawDb = new DatabaseSync(dbPath);
-rawDb.exec("PRAGMA journal_mode = WAL;");
-rawDb.exec("PRAGMA foreign_keys = ON;");
-rawDb.exec("PRAGMA busy_timeout = 5000;");
+export const round2 = (value) => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 
 const SEED_SUBCATEGORIES = {
   "Food & Beverage": ["Grains & Pulses", "Oils", "Sweeteners", "Beverages", "Cereal", "Spices", "Dairy & Bakery", "Snacks"],
@@ -75,50 +70,54 @@ function toPlainObject(row) {
   return row ? { ...row } : null;
 }
 
-let inTransaction = false;
+export function createDbWrapper(rawSqliteDb) {
+  let inTransaction = false;
 
-export const db = {
-  pragma: (statement) => rawDb.exec(`PRAGMA ${statement};`),
-  exec: (sql) => rawDb.exec(sql),
-  close: () => rawDb.close(),
-  transaction: (fn) => (...args) => {
-    if (inTransaction) {
-      return fn(...args);
-    }
-    inTransaction = true;
-    rawDb.exec("BEGIN IMMEDIATE;");
-    try {
-      const result = fn(...args);
-      rawDb.exec("COMMIT;");
-      return result;
-    } catch (err) {
+  return {
+    raw: rawSqliteDb,
+    pragma: (statement) => rawSqliteDb.exec(`PRAGMA ${statement};`),
+    exec: (sql) => rawSqliteDb.exec(sql),
+    close: () => rawSqliteDb.close(),
+    transaction: (fn) => (...args) => {
+      if (inTransaction) {
+        return fn(...args);
+      }
+      inTransaction = true;
+      rawSqliteDb.exec("BEGIN IMMEDIATE;");
       try {
-        rawDb.exec("ROLLBACK;");
-      } catch (_) {}
-      throw err;
-    } finally {
-      inTransaction = false;
+        const result = fn(...args);
+        rawSqliteDb.exec("COMMIT;");
+        return result;
+      } catch (err) {
+        try {
+          rawSqliteDb.exec("ROLLBACK;");
+        } catch (_) {}
+        throw err;
+      } finally {
+        inTransaction = false;
+      }
+    },
+    prepare: (sql) => {
+      const stmt = rawSqliteDb.prepare(sql);
+      stmt.setAllowBareNamedParameters(true);
+      stmt.setAllowUnknownNamedParameters(true);
+
+      return {
+        get: (...args) => toPlainObject(stmt.get(...normalizeArgs(args))),
+        all: (...args) => stmt.all(...normalizeArgs(args)).map((row) => ({ ...row })),
+        run: (...args) => stmt.run(...normalizeArgs(args))
+      };
     }
-  },
-  prepare: (sql) => {
-    const stmt = rawDb.prepare(sql);
-    stmt.setAllowBareNamedParameters(true);
-    stmt.setAllowUnknownNamedParameters(true);
+  };
+}
 
-    return {
-      get: (...args) => toPlainObject(stmt.get(...normalizeArgs(args))),
-      all: (...args) => stmt.all(...normalizeArgs(args)).map((row) => ({ ...row })),
-      run: (...args) => stmt.run(...normalizeArgs(args))
-    };
-  }
-};
-
-const MIGRATIONS = [
+export const MIGRATIONS = [
   {
     version: 1,
     name: "001_initial_schema",
-    up: () => {
-      db.exec(`
+    requiresForeignKeysOff: false,
+    up: (targetDb) => {
+      targetDb.exec(`
         CREATE TABLE IF NOT EXISTS users (
           id TEXT PRIMARY KEY,
           username TEXT NOT NULL UNIQUE,
@@ -226,23 +225,603 @@ const MIGRATIONS = [
   {
     version: 2,
     name: "002_reconciliation_audit",
-    up: () => {
-      const cols = db.prepare("PRAGMA table_info(purchase_invoices)").all().map((c) => c.name);
+    requiresForeignKeysOff: false,
+    up: (targetDb) => {
+      const cols = targetDb.prepare("PRAGMA table_info(purchase_invoices)").all().map((c) => c.name);
       if (!cols.includes("unit_price")) {
-        db.exec("ALTER TABLE purchase_invoices ADD COLUMN unit_price REAL;");
+        targetDb.exec("ALTER TABLE purchase_invoices ADD COLUMN unit_price REAL;");
       }
       if (!cols.includes("verified_quantity")) {
-        db.exec("ALTER TABLE purchase_invoices ADD COLUMN verified_quantity REAL;");
+        targetDb.exec("ALTER TABLE purchase_invoices ADD COLUMN verified_quantity REAL;");
       }
       if (!cols.includes("updated_at")) {
-        db.exec("ALTER TABLE purchase_invoices ADD COLUMN updated_at TEXT;");
+        targetDb.exec("ALTER TABLE purchase_invoices ADD COLUMN updated_at TEXT;");
       }
+    }
+  },
+  {
+    version: 3,
+    name: "003_purchasing_suppliers_movements",
+    requiresForeignKeysOff: true,
+    up: (targetDb) => {
+      // 1. Suppliers master table
+      targetDb.exec(`
+        CREATE TABLE IF NOT EXISTS suppliers (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          contact_person TEXT,
+          phone TEXT,
+          email TEXT,
+          address TEXT,
+          tax_id TEXT,
+          notes TEXT,
+          is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_suppliers_name_nocase
+          ON suppliers (lower(trim(name)));
+      `);
+
+      // Inspect existing legacy columns
+      const oldInvoiceCols = targetDb.prepare("PRAGMA table_info(purchase_invoices)").all().map((c) => c.name);
+      const isLegacyInvoices = oldInvoiceCols.includes("item_id") || oldInvoiceCols.includes("supplier");
+
+      if (isLegacyInvoices) {
+        const legacyInvoices = targetDb
+          .prepare(`
+            SELECT
+              pi.*,
+              i.description AS item_description,
+              i.unit AS item_unit,
+              i.quantity AS item_quantity,
+              i.status AS item_status
+            FROM purchase_invoices pi
+            LEFT JOIN inventory_items i ON i.id = pi.item_id
+            ORDER BY pi.created_at ASC, pi.rowid ASC
+          `)
+          .all();
+
+        const legacyPayments = targetDb
+          .prepare("SELECT * FROM payments ORDER BY created_at ASC, rowid ASC")
+          .all();
+
+        // Populate suppliers from legacy purchase_invoices
+        const supplierIdByLowerName = new Map();
+        const insertSupplier = targetDb.prepare(`
+          INSERT INTO suppliers (id, name, is_active, created_at, updated_at)
+          VALUES (?, ?, 1, ?, ?)
+        `);
+
+        for (const inv of legacyInvoices) {
+          const cleanName = String(inv.supplier || "Unspecified Supplier").trim() || "Unspecified Supplier";
+          const lowerKey = cleanName.toLowerCase();
+          if (!supplierIdByLowerName.has(lowerKey)) {
+            const existingSup = targetDb
+              .prepare("SELECT id FROM suppliers WHERE lower(trim(name)) = ?")
+              .get(lowerKey);
+            if (existingSup) {
+              supplierIdByLowerName.set(lowerKey, existingSup.id);
+            } else {
+              const supId = `SUP-${randomUUID().slice(0, 8).toUpperCase()}`;
+              const ts = inv.created_at || new Date().toISOString();
+              insertSupplier.run(supId, cleanName, ts, ts);
+              supplierIdByLowerName.set(lowerKey, supId);
+            }
+          }
+        }
+
+        // Compute paid totals per invoice to derive accurate header status
+        const paidByInvoiceId = new Map();
+        const invoiceCreatorById = new Map();
+        for (const inv of legacyInvoices) {
+          invoiceCreatorById.set(inv.id, inv.created_by || null);
+        }
+        for (const pay of legacyPayments) {
+          const prev = paidByInvoiceId.get(pay.invoice_id) || 0;
+          paidByInvoiceId.set(pay.invoice_id, round2(prev + Number(pay.amount || 0)));
+        }
+
+        // Create normalized v3 purchasing tables
+        targetDb.exec(`
+          CREATE TABLE purchase_invoices_v3 (
+            id TEXT PRIMARY KEY,
+            invoice_number TEXT NOT NULL UNIQUE,
+            invoice_date TEXT NOT NULL,
+            supplier_id TEXT NOT NULL REFERENCES suppliers(id) ON DELETE RESTRICT,
+            purchase_method TEXT NOT NULL,
+            subtotal REAL NOT NULL DEFAULT 0 CHECK (subtotal >= 0),
+            discount REAL NOT NULL DEFAULT 0 CHECK (discount >= 0),
+            tax_amount REAL NOT NULL DEFAULT 0 CHECK (tax_amount >= 0),
+            other_charges REAL NOT NULL DEFAULT 0 CHECK (other_charges >= 0),
+            total_amount REAL NOT NULL CHECK (total_amount >= 0),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('draft', 'pending', 'partially_paid', 'paid', 'reconciled')),
+            notes TEXT,
+            created_by TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+          );
+
+          CREATE TABLE purchase_invoice_lines (
+            id TEXT PRIMARY KEY,
+            invoice_id TEXT NOT NULL REFERENCES purchase_invoices_v3(id) ON DELETE CASCADE,
+            inventory_item_id TEXT NOT NULL REFERENCES inventory_items(id) ON DELETE RESTRICT,
+            description TEXT NOT NULL,
+            invoiced_quantity REAL NOT NULL CHECK (invoiced_quantity >= 0),
+            unit TEXT NOT NULL,
+            unit_price REAL NOT NULL DEFAULT 0 CHECK (unit_price >= 0),
+            discount REAL NOT NULL DEFAULT 0 CHECK (discount >= 0),
+            tax_amount REAL NOT NULL DEFAULT 0 CHECK (tax_amount >= 0),
+            line_total REAL NOT NULL DEFAULT 0 CHECK (line_total >= 0),
+            received_quantity REAL CHECK (received_quantity IS NULL OR received_quantity >= 0),
+            verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN ('pending', 'verified', 'discrepancy', 'rejected')),
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+          );
+
+          CREATE TABLE payments_v3 (
+            id TEXT PRIMARY KEY,
+            invoice_id TEXT NOT NULL REFERENCES purchase_invoices_v3(id) ON DELETE CASCADE,
+            payment_date TEXT NOT NULL,
+            payment_method TEXT NOT NULL,
+            payment_source TEXT NOT NULL,
+            amount REAL NOT NULL CHECK (amount > 0),
+            transaction_reference TEXT,
+            created_by TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+          );
+        `);
+
+        const insertInvoiceV3 = targetDb.prepare(`
+          INSERT INTO purchase_invoices_v3 (
+            id, invoice_number, invoice_date, supplier_id, purchase_method,
+            subtotal, discount, tax_amount, other_charges, total_amount,
+            status, notes, created_by, created_at, updated_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const insertLineV3 = targetDb.prepare(`
+          INSERT INTO purchase_invoice_lines (
+            id, invoice_id, inventory_item_id, description, invoiced_quantity, unit,
+            unit_price, discount, tax_amount, line_total, received_quantity,
+            verification_status, created_at, updated_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        for (const inv of legacyInvoices) {
+          const cleanName = String(inv.supplier || "Unspecified Supplier").trim() || "Unspecified Supplier";
+          const supplierId = supplierIdByLowerName.get(cleanName.toLowerCase());
+          const paid = paidByInvoiceId.get(inv.id) || 0;
+          const total = round2(inv.total_amount ?? 0);
+          let invStatus = "pending";
+          if (inv.item_status === "reconciled") {
+            invStatus = "reconciled";
+          } else if (total > 0 && paid >= total - 0.01) {
+            invStatus = "paid";
+          } else if (paid > 0) {
+            invStatus = "partially_paid";
+          }
+
+          const createdAt = inv.created_at || new Date().toISOString();
+          const updatedAt = inv.updated_at || createdAt;
+
+          insertInvoiceV3.run(
+            inv.id,
+            inv.invoice_number,
+            inv.invoice_date,
+            supplierId,
+            inv.purchase_method,
+            round2(inv.subtotal ?? 0),
+            round2(inv.discount ?? 0),
+            round2(inv.tax_amount ?? 0),
+            round2(inv.other_charges ?? 0),
+            total,
+            invStatus,
+            inv.notes || null,
+            inv.created_by || null,
+            createdAt,
+            updatedAt
+          );
+
+          if (inv.item_id) {
+            const invoicedQty =
+              inv.verified_quantity !== null && inv.verified_quantity !== undefined && Number(inv.verified_quantity) >= 0
+                ? round2(inv.verified_quantity)
+                : round2(inv.item_quantity ?? 0);
+            const subtotal = round2(inv.subtotal ?? 0);
+            const discount = round2(inv.discount ?? 0);
+            const taxAmount = round2(inv.tax_amount ?? 0);
+            const lineTotal = round2(Math.max(0, subtotal - discount + taxAmount));
+            const unitPrice =
+              inv.unit_price !== null && inv.unit_price !== undefined
+                ? round2(inv.unit_price)
+                : invoicedQty > 0
+                  ? round2(subtotal / invoicedQty)
+                  : 0;
+            const receivedQty =
+              inv.verified_quantity !== null && inv.verified_quantity !== undefined
+                ? round2(inv.verified_quantity)
+                : inv.item_status === "reconciled"
+                  ? round2(inv.item_quantity ?? 0)
+                  : null;
+            let verificationStatus = "pending";
+            if (inv.item_status === "reconciled") {
+              verificationStatus = "verified";
+            } else if (
+              receivedQty !== null &&
+              inv.item_quantity !== null &&
+              inv.item_quantity !== undefined &&
+              Math.abs(receivedQty - Number(inv.item_quantity)) > 0.0001
+            ) {
+              verificationStatus = "discrepancy";
+            }
+
+            insertLineV3.run(
+              `LINE-${randomUUID().slice(0, 8).toUpperCase()}`,
+              inv.id,
+              inv.item_id,
+              inv.item_description || "Migrated Inventory Item",
+              invoicedQty,
+              inv.item_unit || "unit",
+              unitPrice,
+              discount,
+              taxAmount,
+              lineTotal,
+              receivedQty,
+              verificationStatus,
+              createdAt,
+              updatedAt
+            );
+          }
+        }
+
+        const insertPaymentV3 = targetDb.prepare(`
+          INSERT INTO payments_v3 (
+            id, invoice_id, payment_date, payment_method, payment_source,
+            amount, transaction_reference, created_by, created_at, updated_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        for (const pay of legacyPayments) {
+          const ts = pay.created_at || new Date().toISOString();
+          insertPaymentV3.run(
+            pay.id,
+            pay.invoice_id,
+            pay.payment_date,
+            pay.payment_method,
+            pay.payment_source,
+            round2(pay.amount),
+            pay.transaction_reference || null,
+            invoiceCreatorById.get(pay.invoice_id) || null,
+            ts,
+            ts
+          );
+        }
+
+        targetDb.exec(`
+          DROP TABLE payments;
+          DROP TABLE purchase_invoices;
+          ALTER TABLE purchase_invoices_v3 RENAME TO purchase_invoices;
+          ALTER TABLE payments_v3 RENAME TO payments;
+
+          -- Rebuild purchase_invoice_lines so FK references renamed purchase_invoices cleanly
+          CREATE TABLE purchase_invoice_lines_clean (
+            id TEXT PRIMARY KEY,
+            invoice_id TEXT NOT NULL REFERENCES purchase_invoices(id) ON DELETE CASCADE,
+            inventory_item_id TEXT NOT NULL REFERENCES inventory_items(id) ON DELETE RESTRICT,
+            description TEXT NOT NULL,
+            invoiced_quantity REAL NOT NULL CHECK (invoiced_quantity >= 0),
+            unit TEXT NOT NULL,
+            unit_price REAL NOT NULL DEFAULT 0 CHECK (unit_price >= 0),
+            discount REAL NOT NULL DEFAULT 0 CHECK (discount >= 0),
+            tax_amount REAL NOT NULL DEFAULT 0 CHECK (tax_amount >= 0),
+            line_total REAL NOT NULL DEFAULT 0 CHECK (line_total >= 0),
+            received_quantity REAL CHECK (received_quantity IS NULL OR received_quantity >= 0),
+            verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN ('pending', 'verified', 'discrepancy', 'rejected')),
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+          );
+          INSERT INTO purchase_invoice_lines_clean SELECT * FROM purchase_invoice_lines;
+          DROP TABLE purchase_invoice_lines;
+          ALTER TABLE purchase_invoice_lines_clean RENAME TO purchase_invoice_lines;
+        `);
+      }
+
+      // Rebuild stock_movements with structured movement_type and before/after balances
+      const oldMovementCols = targetDb.prepare("PRAGMA table_info(stock_movements)").all().map((c) => c.name);
+      const isLegacyMovements = !oldMovementCols.includes("movement_type");
+
+      if (isLegacyMovements) {
+        const legacyMovements = targetDb
+          .prepare(`
+            SELECT m.*, i.location AS item_location
+            FROM stock_movements m
+            LEFT JOIN inventory_items i ON i.id = m.item_id
+            ORDER BY m.created_at ASC, m.rowid ASC
+          `)
+          .all();
+
+        targetDb.exec(`
+          CREATE TABLE stock_movements_v3 (
+            id TEXT PRIMARY KEY,
+            inventory_item_id TEXT NOT NULL REFERENCES inventory_items(id) ON DELETE CASCADE,
+            movement_type TEXT NOT NULL CHECK (
+              movement_type IN (
+                'STOCK_IN', 'STOCK_OUT', 'ADJUSTMENT_IN', 'ADJUSTMENT_OUT',
+                'TRANSFER_IN', 'TRANSFER_OUT', 'RETURN_IN', 'WASTAGE'
+              )
+            ),
+            quantity REAL NOT NULL CHECK (quantity > 0),
+            quantity_before REAL NOT NULL CHECK (quantity_before >= 0),
+            quantity_after REAL NOT NULL CHECK (quantity_after >= 0),
+            source_location TEXT,
+            destination_location TEXT,
+            reason TEXT NOT NULL,
+            reference_type TEXT,
+            reference_id TEXT,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            CHECK (
+              (movement_type IN ('STOCK_IN', 'ADJUSTMENT_IN', 'TRANSFER_IN', 'RETURN_IN') AND ABS((quantity_after - quantity_before) - quantity) < 0.001)
+              OR
+              (movement_type IN ('STOCK_OUT', 'ADJUSTMENT_OUT', 'TRANSFER_OUT', 'WASTAGE') AND ABS((quantity_before - quantity_after) - quantity) < 0.001)
+            )
+          );
+        `);
+
+        const insertMovementV3 = targetDb.prepare(`
+          INSERT INTO stock_movements_v3 (
+            id, inventory_item_id, movement_type, quantity, quantity_before, quantity_after,
+            source_location, destination_location, reason, reference_type, reference_id,
+            created_by, created_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const runningBalanceByItem = new Map();
+        for (const row of legacyMovements) {
+          const itemId = row.item_id;
+          const prevQty = round2(Math.max(0, runningBalanceByItem.get(itemId) || 0));
+          const rawDelta = round2(row.quantity_delta ?? 0);
+          if (Math.abs(rawDelta) < 0.0001) {
+            continue;
+          }
+
+          const nextQty = round2(Math.max(0, prevQty + rawDelta));
+          const absChange = round2(Math.abs(nextQty - prevQty));
+          if (absChange < 0.0001) {
+            continue;
+          }
+
+          const reasonLower = String(row.reason || "").toLowerCase();
+          let movementType;
+          if (nextQty > prevQty) {
+            movementType =
+              reasonLower.includes("initial intake") || row.reference_id === itemId
+                ? "STOCK_IN"
+                : reasonLower.includes("return")
+                  ? "RETURN_IN"
+                  : "ADJUSTMENT_IN";
+          } else {
+            movementType = reasonLower.includes("wastage") ? "WASTAGE" : "ADJUSTMENT_OUT";
+          }
+
+          let referenceType = "MANUAL";
+          if (row.reference_id) {
+            const refStr = String(row.reference_id);
+            if (refStr.startsWith("INV-")) referenceType = "PURCHASE_INVOICE";
+            else if (refStr.startsWith("ITM-")) referenceType = "INVENTORY_INTAKE";
+          }
+
+          const isInbound = nextQty > prevQty;
+          insertMovementV3.run(
+            row.id,
+            itemId,
+            movementType,
+            absChange,
+            prevQty,
+            nextQty,
+            isInbound ? null : (row.item_location || null),
+            isInbound ? (row.item_location || null) : null,
+            row.reason || "Migrated movement",
+            referenceType,
+            row.reference_id || null,
+            row.created_by || "system",
+            row.created_at || new Date().toISOString()
+          );
+          runningBalanceByItem.set(itemId, nextQty);
+        }
+
+        targetDb.exec(`
+          DROP TABLE stock_movements;
+          ALTER TABLE stock_movements_v3 RENAME TO stock_movements;
+        `);
+      }
+
+      // Indexes for normalized v3 schema
+      targetDb.exec(`
+        CREATE INDEX IF NOT EXISTS idx_suppliers_active_name
+          ON suppliers (is_active, name);
+        CREATE INDEX IF NOT EXISTS idx_purchase_invoices_supplier_date
+          ON purchase_invoices (supplier_id, invoice_date DESC, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_purchase_invoices_status
+          ON purchase_invoices (status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_purchase_invoice_lines_invoice
+          ON purchase_invoice_lines (invoice_id, created_at ASC);
+        CREATE INDEX IF NOT EXISTS idx_purchase_invoice_lines_item
+          ON purchase_invoice_lines (inventory_item_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_payments_invoice
+          ON payments (invoice_id, payment_date);
+        CREATE INDEX IF NOT EXISTS idx_stock_movements_item_created
+          ON stock_movements (inventory_item_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_stock_movements_type
+          ON stock_movements (movement_type, created_at DESC);
+      `);
+    },
+    down: (targetDb) => {
+      // Reversible downgrade from v3 -> v2 (retaining primary line per invoice)
+      const invoices = targetDb
+        .prepare(`
+          SELECT
+            pi.*,
+            s.name AS supplier_name
+          FROM purchase_invoices pi
+          LEFT JOIN suppliers s ON s.id = pi.supplier_id
+          ORDER BY pi.created_at ASC
+        `)
+        .all();
+
+      const lines = targetDb
+        .prepare("SELECT * FROM purchase_invoice_lines ORDER BY created_at ASC, rowid ASC")
+        .all();
+      const firstLineByInvoice = new Map();
+      for (const line of lines) {
+        if (!firstLineByInvoice.has(line.invoice_id)) {
+          firstLineByInvoice.set(line.invoice_id, line);
+        }
+      }
+
+      const payments = targetDb.prepare("SELECT * FROM payments ORDER BY created_at ASC").all();
+      const movements = targetDb.prepare("SELECT * FROM stock_movements ORDER BY created_at ASC, rowid ASC").all();
+
+      targetDb.exec(`
+        CREATE TABLE purchase_invoices_v2 (
+          id TEXT PRIMARY KEY,
+          item_id TEXT NOT NULL REFERENCES inventory_items(id) ON DELETE CASCADE,
+          invoice_number TEXT NOT NULL UNIQUE,
+          invoice_date TEXT NOT NULL,
+          supplier TEXT NOT NULL,
+          purchase_method TEXT NOT NULL,
+          subtotal REAL NOT NULL DEFAULT 0 CHECK (subtotal >= 0),
+          discount REAL NOT NULL DEFAULT 0 CHECK (discount >= 0),
+          tax_amount REAL NOT NULL DEFAULT 0 CHECK (tax_amount >= 0),
+          other_charges REAL NOT NULL DEFAULT 0 CHECK (other_charges >= 0),
+          total_amount REAL NOT NULL CHECK (total_amount >= 0),
+          notes TEXT,
+          created_by TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          unit_price REAL,
+          verified_quantity REAL,
+          updated_at TEXT
+        );
+
+        CREATE TABLE payments_v2 (
+          id TEXT PRIMARY KEY,
+          invoice_id TEXT NOT NULL REFERENCES purchase_invoices_v2(id) ON DELETE CASCADE,
+          payment_date TEXT NOT NULL,
+          payment_method TEXT NOT NULL,
+          payment_source TEXT NOT NULL,
+          amount REAL NOT NULL CHECK (amount > 0),
+          transaction_reference TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE stock_movements_v2 (
+          id TEXT PRIMARY KEY,
+          item_id TEXT NOT NULL REFERENCES inventory_items(id) ON DELETE CASCADE,
+          quantity_delta REAL NOT NULL,
+          reason TEXT NOT NULL,
+          reference_id TEXT,
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+      `);
+
+      const insertInvV2 = targetDb.prepare(`
+        INSERT INTO purchase_invoices_v2 (
+          id, item_id, invoice_number, invoice_date, supplier, purchase_method,
+          subtotal, discount, tax_amount, other_charges, total_amount, notes,
+          created_by, created_at, unit_price, verified_quantity, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const inv of invoices) {
+        const line = firstLineByInvoice.get(inv.id);
+        if (!line) continue;
+        insertInvV2.run(
+          inv.id,
+          line.inventory_item_id,
+          inv.invoice_number,
+          inv.invoice_date,
+          inv.supplier_name || "Unspecified Supplier",
+          inv.purchase_method,
+          inv.subtotal,
+          inv.discount,
+          inv.tax_amount,
+          inv.other_charges,
+          inv.total_amount,
+          inv.notes,
+          inv.created_by,
+          inv.created_at,
+          line.unit_price,
+          line.received_quantity,
+          inv.updated_at
+        );
+      }
+
+      const insertPayV2 = targetDb.prepare(`
+        INSERT INTO payments_v2 (id, invoice_id, payment_date, payment_method, payment_source, amount, transaction_reference, created_at)
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM purchase_invoices_v2 WHERE id = ?)
+      `);
+      for (const p of payments) {
+        insertPayV2.run(
+          p.id,
+          p.invoice_id,
+          p.payment_date,
+          p.payment_method,
+          p.payment_source,
+          p.amount,
+          p.transaction_reference,
+          p.created_at,
+          p.invoice_id
+        );
+      }
+
+      const insertMovV2 = targetDb.prepare(`
+        INSERT INTO stock_movements_v2 (id, item_id, quantity_delta, reason, reference_id, created_by, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const m of movements) {
+        insertMovV2.run(
+          m.id,
+          m.inventory_item_id,
+          round2(m.quantity_after - m.quantity_before),
+          m.reason,
+          m.reference_id,
+          m.created_by,
+          m.created_at
+        );
+      }
+
+      targetDb.exec(`
+        DROP TABLE payments;
+        DROP TABLE purchase_invoice_lines;
+        DROP TABLE purchase_invoices;
+        DROP TABLE suppliers;
+        DROP TABLE stock_movements;
+
+        ALTER TABLE purchase_invoices_v2 RENAME TO purchase_invoices;
+        ALTER TABLE payments_v2 RENAME TO payments;
+        ALTER TABLE stock_movements_v2 RENAME TO stock_movements;
+
+        CREATE INDEX IF NOT EXISTS idx_stock_movements_item ON stock_movements (item_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_purchase_invoices_item ON purchase_invoices (item_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_payments_invoice ON payments (invoice_id, payment_date);
+      `);
     }
   }
 ];
 
-function runMigrations() {
-  db.exec(`
+export function runMigrationsOn(targetDb, options = {}) {
+  const { maxVersion = Number.POSITIVE_INFINITY, filePath = null } = options;
+
+  targetDb.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       version INTEGER PRIMARY KEY,
       name TEXT NOT NULL,
@@ -250,25 +829,84 @@ function runMigrations() {
     );
   `);
 
-  const appliedStmt = db.prepare("SELECT version FROM schema_migrations WHERE version = ?");
-  const insertMigration = db.prepare("INSERT INTO schema_migrations (version, name) VALUES (?, ?)");
+  const appliedStmt = targetDb.prepare("SELECT version FROM schema_migrations WHERE version = ?");
+  const insertMigration = targetDb.prepare("INSERT INTO schema_migrations (version, name) VALUES (?, ?)");
 
   for (const migration of MIGRATIONS) {
-    if (!appliedStmt.get(migration.version)) {
-      db.transaction(() => {
-        migration.up();
+    if (migration.version > maxVersion) continue;
+    if (appliedStmt.get(migration.version)) continue;
+
+    if (
+      migration.version === 3 &&
+      filePath &&
+      filePath !== ":memory:" &&
+      existsSync(filePath) &&
+      appliedStmt.get(1)
+    ) {
+      targetDb.raw.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      const backupPath = `${filePath}.pre-v3.bak`;
+      if (!existsSync(backupPath)) {
+        copyFileSync(filePath, backupPath);
+      }
+    }
+
+    if (migration.requiresForeignKeysOff) {
+      targetDb.raw.exec("PRAGMA foreign_keys = OFF;");
+    }
+
+    try {
+      targetDb.transaction(() => {
+        migration.up(targetDb);
+        if (migration.requiresForeignKeysOff) {
+          const fkErrors = targetDb.prepare("PRAGMA foreign_key_check;").all();
+          if (fkErrors.length > 0) {
+            throw new Error(`Foreign key check failed during migration v${migration.version}: ${JSON.stringify(fkErrors[0])}`);
+          }
+        }
         insertMigration.run(migration.version, migration.name);
       })();
+    } finally {
+      if (migration.requiresForeignKeysOff) {
+        targetDb.raw.exec("PRAGMA foreign_keys = ON;");
+      }
     }
   }
 }
 
-function seedInitialData() {
-  db.transaction(() => {
-    const categoryCount = db.prepare("SELECT COUNT(*) AS count FROM categories").get()?.count || 0;
+export function rollbackLastMigration(targetDb, targetVersion = 3) {
+  const migration = MIGRATIONS.find((m) => m.version === targetVersion);
+  if (!migration || typeof migration.down !== "function") {
+    throw new Error(`No reversible down migration found for version ${targetVersion}`);
+  }
+  const applied = targetDb.prepare("SELECT version FROM schema_migrations WHERE version = ?").get(targetVersion);
+  if (!applied) return false;
+
+  if (migration.requiresForeignKeysOff) {
+    targetDb.raw.exec("PRAGMA foreign_keys = OFF;");
+  }
+  try {
+    targetDb.transaction(() => {
+      migration.down(targetDb);
+      const fkErrors = targetDb.prepare("PRAGMA foreign_key_check;").all();
+      if (fkErrors.length > 0) {
+        throw new Error(`Foreign key check failed during rollback v${targetVersion}: ${JSON.stringify(fkErrors[0])}`);
+      }
+      targetDb.prepare("DELETE FROM schema_migrations WHERE version = ?").run(targetVersion);
+    })();
+  } finally {
+    if (migration.requiresForeignKeysOff) {
+      targetDb.raw.exec("PRAGMA foreign_keys = ON;");
+    }
+  }
+  return true;
+}
+
+export function seedInitialDataOn(targetDb) {
+  targetDb.transaction(() => {
+    const categoryCount = targetDb.prepare("SELECT COUNT(*) AS count FROM categories").get()?.count || 0;
     if (categoryCount === 0) {
-      const insertCategory = db.prepare("INSERT INTO categories (name, description) VALUES (?, ?)");
-      const insertSubcategory = db.prepare("INSERT INTO subcategories (id, category_name, name) VALUES (?, ?, ?)");
+      const insertCategory = targetDb.prepare("INSERT INTO categories (name, description) VALUES (?, ?)");
+      const insertSubcategory = targetDb.prepare("INSERT INTO subcategories (id, category_name, name) VALUES (?, ?, ?)");
       for (const [catName, subs] of Object.entries(SEED_SUBCATEGORIES)) {
         insertCategory.run(catName, `${catName} inventory category`);
         for (const subName of subs) {
@@ -277,9 +915,9 @@ function seedInitialData() {
       }
     }
 
-    const userCount = db.prepare("SELECT COUNT(*) AS count FROM users").get()?.count || 0;
+    const userCount = targetDb.prepare("SELECT COUNT(*) AS count FROM users").get()?.count || 0;
     if (userCount === 0) {
-      const insertUser = db.prepare(`
+      const insertUser = targetDb.prepare(`
         INSERT INTO users (id, username, email, full_name, role, assigned_category, password_hash)
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `);
@@ -309,80 +947,59 @@ function seedInitialData() {
       }
     }
 
-    const itemCount = db.prepare("SELECT COUNT(*) AS count FROM inventory_items").get()?.count || 0;
+    const itemCount = targetDb.prepare("SELECT COUNT(*) AS count FROM inventory_items").get()?.count || 0;
     if (itemCount === 0) {
-      const insertItem = db.prepare(`
+      const insertItem = targetDb.prepare(`
         INSERT INTO inventory_items (id, description, category, subcategory, quantity, unit, location, pack_dimension, status, image, notes, entered_at, created_by, created_at)
         VALUES (@id, @description, @category, @subcategory, @quantity, @unit, @location, @pack_dimension, @status, @image, @notes, @entered_at, @created_by, @created_at)
       `);
-      const insertMovement = db.prepare(`
-        INSERT INTO stock_movements (id, item_id, quantity_delta, reason, reference_id, created_by, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `);
-      for (const item of SEED_ITEMS) {
-        insertItem.run({ ...item, image: null, notes: null });
-        insertMovement.run(randomUUID(), item.id, item.quantity, "initial intake", item.id, item.created_by, item.created_at);
+      const movementCols = targetDb.prepare("PRAGMA table_info(stock_movements)").all().map((c) => c.name);
+      const isV3Movements = movementCols.includes("movement_type");
+
+      if (isV3Movements) {
+        const insertMovement = targetDb.prepare(`
+          INSERT INTO stock_movements (
+            id, inventory_item_id, movement_type, quantity, quantity_before, quantity_after,
+            source_location, destination_location, reason, reference_type, reference_id,
+            created_by, created_at
+          )
+          VALUES (?, ?, 'STOCK_IN', ?, 0, ?, NULL, ?, 'initial intake', 'INVENTORY_INTAKE', ?, ?, ?)
+        `);
+        for (const item of SEED_ITEMS) {
+          insertItem.run({ ...item, image: null, notes: null });
+          insertMovement.run(
+            randomUUID(),
+            item.id,
+            item.quantity,
+            item.quantity,
+            item.location,
+            item.id,
+            item.created_by,
+            item.created_at
+          );
+        }
+      } else {
+        const insertMovement = targetDb.prepare(`
+          INSERT INTO stock_movements (id, item_id, quantity_delta, reason, reference_id, created_by, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const item of SEED_ITEMS) {
+          insertItem.run({ ...item, image: null, notes: null });
+          insertMovement.run(randomUUID(), item.id, item.quantity, "initial intake", item.id, item.created_by, item.created_at);
+        }
       }
     }
   })();
 }
 
-runMigrations();
-seedInitialData();
+mkdirSync(dirname(dbPath), { recursive: true });
 
-export function getSubcategoriesMap() {
-  const categories = db.prepare("SELECT name FROM categories ORDER BY rowid ASC").all();
-  const rows = db.prepare("SELECT category_name, name FROM subcategories ORDER BY rowid ASC").all();
-  const map = {};
-  for (const cat of categories) {
-    map[cat.name] = [];
-  }
-  for (const row of rows) {
-    if (!map[row.category_name]) map[row.category_name] = [];
-    map[row.category_name].push(row.name);
-  }
-  return map;
-}
+const rawDb = new DatabaseSync(dbPath);
+rawDb.exec("PRAGMA journal_mode = WAL;");
+rawDb.exec("PRAGMA foreign_keys = ON;");
+rawDb.exec("PRAGMA busy_timeout = 5000;");
 
-export function addSubcategory(categoryName, subcategoryName) {
-  return db.transaction(() => {
-    const cleanCategory = String(categoryName || "").trim();
-    const cleanSub = String(subcategoryName || "").trim();
+export const db = createDbWrapper(rawDb);
 
-    db.prepare("INSERT OR IGNORE INTO categories (name, description) VALUES (?, ?)").run(
-      cleanCategory,
-      `${cleanCategory} inventory category`
-    );
-
-    const existing = db
-      .prepare("SELECT id, name FROM subcategories WHERE category_name = ? AND lower(name) = lower(?)")
-      .get(cleanCategory, cleanSub);
-
-    if (!existing) {
-      db.prepare("INSERT INTO subcategories (id, category_name, name) VALUES (?, ?, ?)").run(
-        `SUB-${randomUUID().slice(0, 8).toUpperCase()}`,
-        cleanCategory,
-        cleanSub
-      );
-    }
-
-    const list = db
-      .prepare("SELECT name FROM subcategories WHERE category_name = ? ORDER BY rowid ASC")
-      .all(cleanCategory)
-      .map((r) => r.name);
-
-    return {
-      category: cleanCategory,
-      subcategories: list,
-      added: existing ? existing.name : cleanSub,
-      alreadyExists: Boolean(existing)
-    };
-  })();
-}
-
-export function findCanonicalSubcategory(categoryName, subcategoryName) {
-  const row = db
-    .prepare("SELECT name FROM subcategories WHERE category_name = ? AND lower(name) = lower(?)")
-    .get(String(categoryName || "").trim(), String(subcategoryName || "").trim());
-  return row ? row.name : null;
-}
+runMigrationsOn(db, { filePath: dbPath });
+seedInitialDataOn(db);

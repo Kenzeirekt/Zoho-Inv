@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { db, hashSessionToken } from "./database.js";
+import { hashSessionToken } from "./database.js";
+import { repositories } from "./repositories/index.js";
 
 const SESSION_TTL_HOURS = Math.max(1, Number(process.env.SESSION_TTL_HOURS || 168));
 
@@ -18,7 +19,7 @@ export function sanitizeUser(row) {
 }
 
 export function purgeExpiredSessions() {
-  db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(new Date().toISOString());
+  repositories.users.purgeExpiredSessions(new Date().toISOString());
 }
 
 export function createSession(userId) {
@@ -27,18 +28,13 @@ export function createSession(userId) {
   const tokenHash = hashSessionToken(token);
   const expiresAt = new Date(Date.now() + SESSION_TTL_HOURS * 60 * 60 * 1000).toISOString();
 
-  db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(
-    tokenHash,
-    userId,
-    expiresAt
-  );
+  repositories.users.createSession({ tokenHash, userId, expiresAt });
 
   return { token, expiresAt };
 }
 
 export function revokeSession(tokenHash) {
-  if (!tokenHash) return;
-  db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+  repositories.users.deleteSession(tokenHash);
 }
 
 export function extractBearerToken(req) {
@@ -56,22 +52,7 @@ export function requireAuth(req, res, next) {
     }
 
     const tokenHash = hashSessionToken(token);
-    const row = db.prepare(`
-      SELECT
-        s.token_hash,
-        s.expires_at,
-        u.id,
-        u.username,
-        u.email,
-        u.full_name,
-        u.role,
-        u.assigned_category,
-        u.is_active,
-        u.created_at
-      FROM sessions s
-      JOIN users u ON u.id = s.user_id
-      WHERE s.token_hash = ?
-    `).get(tokenHash);
+    const row = repositories.users.findSessionWithUser(tokenHash);
 
     if (!row) {
       return res.status(401).json({ error: "Invalid or expired session" });

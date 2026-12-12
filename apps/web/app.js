@@ -46,10 +46,7 @@ const state = {
   intakeImage: null,
   intakeDraft: getDefaultDraft(),
   showSubcatCreator: false,
-  apiBaseUrl:
-    (typeof localStorage !== "undefined" && localStorage.getItem(STORAGE_KEYS.apiBase)) ||
-    (typeof import.meta !== "undefined" && import.meta.env?.VITE_STOCKWISE_API_BASE) ||
-    "",
+  apiBaseUrl: "",
   syncQueue: [],
   syncing: false,
   connectionTestResult: null,
@@ -87,6 +84,34 @@ const isCapacitorNative = () =>
       window.Capacitor?.platform === "ios" ||
       window.location.protocol === "capacitor:")
   );
+
+const isHostedRemoteWeb = () =>
+  typeof window !== "undefined" &&
+  !isCapacitorNative() &&
+  window.location.protocol === "https:" &&
+  !["localhost", "127.0.0.1"].includes(window.location.hostname);
+
+const isLocalhostUrl = (url) =>
+  /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(String(url || "").trim().replace(/\/+$/, ""));
+
+function resolveInitialApiBaseUrl() {
+  let saved = "";
+  try {
+    saved = (typeof localStorage !== "undefined" && localStorage.getItem(STORAGE_KEYS.apiBase)) || "";
+  } catch (_) {}
+  if (isHostedRemoteWeb() && isLocalhostUrl(saved)) {
+    try {
+      localStorage.removeItem(STORAGE_KEYS.apiBase);
+    } catch (_) {}
+    saved = "";
+  }
+  const envBase = (typeof import.meta !== "undefined" && import.meta.env?.VITE_STOCKWISE_API_BASE) || "";
+  if (saved) return saved;
+  if (isHostedRemoteWeb() && isLocalhostUrl(envBase)) return "";
+  return envBase;
+}
+
+state.apiBaseUrl = resolveInitialApiBaseUrl();
 
 function readJsonStorage(key, fallback) {
   try {
@@ -527,11 +552,12 @@ function renderAuthScreen() {
               </div>
               <div class="field" style="margin-bottom:10px">
                 <label>Backend Server URL (leave blank for same-origin web)</label>
-                <input id="auth-api-base" value="${esc(state.apiBaseUrl)}" placeholder="https://your-stockwise-api.run.app" />
+                <input id="auth-api-base" value="${esc(state.apiBaseUrl)}" placeholder="Blank = current server (or enter https://... for mobile)" />
               </div>
-              <div style="display:flex;gap:8px">
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
                 <button type="button" class="button secondary" id="save-api-base-btn" style="flex:1">Save URL</button>
                 <button type="button" class="button secondary" id="test-api-base-btn" style="flex:1">Test Server</button>
+                ${!isCapacitorNative() && state.apiBaseUrl ? `<button type="button" class="button secondary" id="reset-api-base-btn" style="flex-basis:100%">Use Same-Origin (Web)</button>` : ""}
               </div>
               ${state.connectionTestResult ? `
                 <div style="margin-top:10px;font-size:12px;color:${state.connectionTestResult.ok ? "var(--green-dark)" : "var(--danger)"};font-weight:600">
@@ -1405,6 +1431,9 @@ async function testServerConnection(inputSelector) {
   const input = document.querySelector(inputSelector);
   try {
     const normalized = normalizeApiBase(input?.value || "");
+    if (isHostedRemoteWeb() && isLocalhostUrl(normalized)) {
+      throw new Error("Cannot reach http://localhost from a hosted HTTPS web page. Clear the URL (leave blank) for same-origin web.");
+    }
     state.apiBaseUrl = normalized;
     localStorage.setItem(STORAGE_KEYS.apiBase, normalized);
     const res = await safeFetch(getHealthUrl());
@@ -1415,7 +1444,12 @@ async function testServerConnection(inputSelector) {
     state.connectionTestResult = { ok: true, message: `Connected (${data.database || "sqlite"})` };
     await bootstrapAuthState();
   } catch (err) {
-    state.connectionTestResult = { ok: false, message: err.message || "Connection failed" };
+    const rawMsg = err?.message || "Connection failed";
+    const friendlyMsg =
+      rawMsg === "Failed to fetch" && isLocalhostUrl(input?.value || state.apiBaseUrl)
+        ? "Cannot reach localhost:3000 from this device/browser. Clear the field for same-origin web, or use your https://... server URL on Android."
+        : rawMsg;
+    state.connectionTestResult = { ok: false, message: friendlyMsg };
     render();
   }
 }
@@ -1424,14 +1458,29 @@ function saveServerBaseUrl(inputSelector) {
   const input = document.querySelector(inputSelector);
   try {
     const normalized = normalizeApiBase(input?.value || "");
+    if (isHostedRemoteWeb() && isLocalhostUrl(normalized)) {
+      throw new Error("Leave Backend Server URL blank on hosted web preview (localhost:3000 is blocked on HTTPS pages).");
+    }
     state.apiBaseUrl = normalized;
     localStorage.setItem(STORAGE_KEYS.apiBase, normalized);
     state.connectionTestResult = { ok: true, message: normalized ? `Saved: ${normalized}` : "Using same-origin server" };
     render();
     showToast("Server URL saved");
   } catch (err) {
+    state.connectionTestResult = { ok: false, message: err.message || "Invalid Server URL" };
+    render();
     showError(err);
   }
+}
+
+async function resetToSameOriginWeb() {
+  state.apiBaseUrl = "";
+  try {
+    localStorage.removeItem(STORAGE_KEYS.apiBase);
+  } catch (_) {}
+  const authInput = document.querySelector("#auth-api-base");
+  if (authInput) authInput.value = "";
+  await testServerConnection("#auth-api-base");
 }
 
 function bindEvents() {
@@ -1483,6 +1532,7 @@ function bindEvents() {
 
   document.querySelector("#save-api-base-btn")?.addEventListener("click", () => saveServerBaseUrl("#auth-api-base"));
   document.querySelector("#test-api-base-btn")?.addEventListener("click", () => testServerConnection("#auth-api-base"));
+  document.querySelector("#reset-api-base-btn")?.addEventListener("click", resetToSameOriginWeb);
   document.querySelector("#settings-save-url-btn")?.addEventListener("click", () => saveServerBaseUrl("#settings-api-base"));
   document.querySelector("#settings-test-url-btn")?.addEventListener("click", () => testServerConnection("#settings-api-base"));
   document.querySelector("#settings-sync-now-btn")?.addEventListener("click", flushSyncQueue);
