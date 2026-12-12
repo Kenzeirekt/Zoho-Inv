@@ -2,10 +2,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { ConflictError } from "../../errors.js";
 
-const LIKE_ESCAPE = "\\\\";
-
 function escapeLikePattern(value) {
-  return String(value || "").replace(/[\\\\%_]/g, "\\\\$&");
+  return String(value || "").replace(/[\\%_]/g, "\\$&");
 }
 
 function mapSupplierRow(row) {
@@ -123,12 +121,12 @@ function isUniqueViolation(error) {
 }
 
 const USER_COLUMNS = "id, username, email, full_name, role, assigned_category, is_active, created_at";
-const INVENTORY_SELECT = \`SELECT i.*, u.full_name AS created_by_name
-  FROM inventory_items i LEFT JOIN users u ON u.id = i.created_by\`;
-const MOVEMENT_SELECT = \`SELECT m.*, u.full_name AS created_by_name
-  FROM stock_movements m LEFT JOIN users u ON u.id = m.created_by\`;
-const INVOICE_SELECT = \`SELECT pi.*, s.name AS supplier_name
-  FROM purchase_invoices pi JOIN suppliers s ON s.id = pi.supplier_id\`;
+const INVENTORY_SELECT = `SELECT i.*, u.full_name AS created_by_name
+  FROM inventory_items i LEFT JOIN users u ON u.id = i.created_by`;
+const MOVEMENT_SELECT = `SELECT m.*, u.full_name AS created_by_name
+  FROM stock_movements m LEFT JOIN users u ON u.id = m.created_by`;
+const INVOICE_SELECT = `SELECT pi.*, s.name AS supplier_name
+  FROM purchase_invoices pi JOIN suppliers s ON s.id = pi.supplier_id`;
 
 export function createPostgresRepositories(pool) {
   if (!pool || typeof pool.connect !== "function" || typeof pool.query !== "function") {
@@ -178,13 +176,13 @@ export function createPostgresRepositories(pool) {
     },
     async countByRole(role, { activeOnly = true } = {}) {
       const r = await query(
-        \`SELECT COUNT(*)::int AS count FROM users WHERE role = $1 AND ($2::boolean = false OR is_active = true)\`,
+        `SELECT COUNT(*)::int AS count FROM users WHERE role = $1 AND ($2::boolean = false OR is_active = true)`,
         [role, activeOnly]
       );
       return Number(r.rows[0]?.count || 0);
     },
     async findById(id) {
-      const r = await query(\`SELECT \${USER_COLUMNS} FROM users WHERE id = $1\`, [id]);
+      const r = await query(`SELECT ${USER_COLUMNS} FROM users WHERE id = $1`, [id]);
       return r.rows[0] || null;
     },
     async findByIdentifier(identifier) {
@@ -192,15 +190,15 @@ export function createPostgresRepositories(pool) {
       return r.rows[0] || null;
     },
     async listAll() {
-      const r = await query(\`SELECT \${USER_COLUMNS} FROM users ORDER BY created_at ASC, id ASC\`);
+      const r = await query(`SELECT ${USER_COLUMNS} FROM users ORDER BY created_at ASC, id ASC`);
       return r.rows;
     },
     async create({ id, username, email, fullName, role, assignedCategory, passwordHash }) {
       try {
-        const r = await query(\`
+        const r = await query(`
           INSERT INTO users (id, username, email, full_name, role, assigned_category, password_hash)
           VALUES ($1, $2, $3, $4, $5, $6, $7)
-          RETURNING \${USER_COLUMNS}\`,
+          RETURNING ${USER_COLUMNS}`,
         [id, username, email, fullName, role, assignedCategory ?? null, passwordHash]);
         return r.rows[0];
       } catch (error) {
@@ -213,10 +211,10 @@ export function createPostgresRepositories(pool) {
       const existing = existingResult.rows[0];
       if (!existing) return null;
       try {
-        const r = await query(\`
+        const r = await query(`
           UPDATE users SET full_name = $1, role = $2, assigned_category = $3,
             is_active = $4, password_hash = $5
-          WHERE id = $6 RETURNING \${USER_COLUMNS}\`,
+          WHERE id = $6 RETURNING ${USER_COLUMNS}`,
         [
           fields.fullName !== undefined ? fields.fullName : existing.full_name,
           fields.role !== undefined ? fields.role : existing.role,
@@ -238,10 +236,10 @@ export function createPostgresRepositories(pool) {
       await query("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)", [tokenHash, userId, expiresAt]);
     },
     async findSessionWithUser(tokenHash) {
-      const r = await query(\`
+      const r = await query(`
         SELECT s.token_hash, s.expires_at, u.id, u.username, u.email, u.full_name,
           u.role, u.assigned_category, u.is_active, u.created_at
-        FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1\`, [tokenHash]);
+        FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1`, [tokenHash]);
       return r.rows[0] || null;
     },
     async deleteSession(tokenHash) {
@@ -283,7 +281,7 @@ export function createPostgresRepositories(pool) {
         const subcategory = String(subcategoryName || "").trim();
         await query(
           "INSERT INTO categories (name, description) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
-          [category, \`\${category} inventory category\`]
+          [category, `${category} inventory category`]
         );
         const existing = await query(
           "SELECT id, name FROM subcategories WHERE category_name = $1 AND lower(name) = lower($2) LIMIT 1",
@@ -292,7 +290,7 @@ export function createPostgresRepositories(pool) {
         if (!existing.rows[0]) {
           await query(
             "INSERT INTO subcategories (id, category_name, name) VALUES ($1, $2, $3)",
-            [\`SUB-\${randomUUID().slice(0, 8).toUpperCase()}\`, category, subcategory]
+            [`SUB-${randomUUID().slice(0, 8).toUpperCase()}`, category, subcategory]
           );
         }
         const list = await query(
@@ -310,16 +308,16 @@ export function createPostgresRepositories(pool) {
   const suppliers = {
     async list({ search = "", activeOnly = false } = {}) {
       const clean = String(search || "").trim();
-      const pattern = \`%\${escapeLikePattern(clean)}%\`;
-      const r = await query(\`
+      const pattern = `%${escapeLikePattern(clean)}%`;
+      const r = await query(`
         SELECT * FROM suppliers
         WHERE ($1::boolean = false OR is_active = true)
-          AND ($2 = '' OR name ILIKE $3 ESCAPE '\\\\'
-            OR COALESCE(contact_person, '') ILIKE $3 ESCAPE '\\\\'
-            OR COALESCE(phone, '') ILIKE $3 ESCAPE '\\\\'
-            OR COALESCE(email, '') ILIKE $3 ESCAPE '\\\\'
-            OR COALESCE(tax_id, '') ILIKE $3 ESCAPE '\\\\')
-        ORDER BY lower(name) ASC, id ASC\`, [activeOnly, clean, pattern]);
+          AND ($2 = '' OR name ILIKE $3 ESCAPE E'\\\\'
+            OR COALESCE(contact_person, '') ILIKE $3 ESCAPE E'\\\\'
+            OR COALESCE(phone, '') ILIKE $3 ESCAPE E'\\\\'
+            OR COALESCE(email, '') ILIKE $3 ESCAPE E'\\\\'
+            OR COALESCE(tax_id, '') ILIKE $3 ESCAPE E'\\\\')
+        ORDER BY lower(name) ASC, id ASC`, [activeOnly, clean, pattern]);
       return r.rows.map(mapSupplierRow);
     },
     async findById(id) {
@@ -333,15 +331,15 @@ export function createPostgresRepositories(pool) {
       return mapSupplierRow(r.rows[0]);
     },
     async create({ id, name, contactPerson = null, phone = null, email = null, address = null, taxId = null, notes = null, isActive = true }) {
-      const supplierId = id || \`SUP-\${randomUUID().slice(0, 8).toUpperCase()}\`;
+      const supplierId = id || `SUP-${randomUUID().slice(0, 8).toUpperCase()}`;
       try {
-        const r = await query(\`
+        const r = await query(`
           INSERT INTO suppliers (id, name, contact_person, phone, email, address, tax_id, notes, is_active)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *\`,
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
         [supplierId, String(name).trim(), contactPerson || null, phone || null, email || null, address || null, taxId || null, notes || null, Boolean(isActive)]);
         return mapSupplierRow(r.rows[0]);
       } catch (error) {
-        if (isUniqueViolation(error)) throw new ConflictError(\`Supplier '\${String(name).trim()}' already exists\`);
+        if (isUniqueViolation(error)) throw new ConflictError(`Supplier '${String(name).trim()}' already exists`);
         throw error;
       }
     },
@@ -350,10 +348,10 @@ export function createPostgresRepositories(pool) {
       const existing = mapSupplierRow(found.rows[0]);
       if (!existing) return null;
       try {
-        const r = await query(\`
+        const r = await query(`
           UPDATE suppliers SET name=$1, contact_person=$2, phone=$3, email=$4, address=$5,
             tax_id=$6, notes=$7, is_active=$8, updated_at=now()
-          WHERE id=$9 RETURNING *\`,
+          WHERE id=$9 RETURNING *`,
         [
           fields.name !== undefined ? String(fields.name).trim() : existing.name,
           fields.contactPerson !== undefined ? fields.contactPerson : existing.contactPerson,
@@ -367,7 +365,7 @@ export function createPostgresRepositories(pool) {
         ]);
         return mapSupplierRow(r.rows[0]);
       } catch (error) {
-        if (isUniqueViolation(error)) throw new ConflictError(\`Supplier '\${String(fields.name ?? existing.name).trim()}' already exists\`);
+        if (isUniqueViolation(error)) throw new ConflictError(`Supplier '${String(fields.name ?? existing.name).trim()}' already exists`);
         throw error;
       }
     }
@@ -376,27 +374,27 @@ export function createPostgresRepositories(pool) {
   const inventory = {
     async search({ query: searchText = "", status = null, category = null } = {}) {
       const clean = String(searchText || "").trim();
-      const pattern = \`%\${escapeLikePattern(clean)}%\`;
-      const r = await query(\`
-        \${INVENTORY_SELECT}
-        WHERE ($1 = '' OR i.description ILIKE $2 ESCAPE '\\\\' OR i.category ILIKE $2 ESCAPE '\\\\'
-          OR i.subcategory ILIKE $2 ESCAPE '\\\\' OR i.location ILIKE $2 ESCAPE '\\\\'
-          OR COALESCE(i.notes, '') ILIKE $2 ESCAPE '\\\\')
+      const pattern = `%${escapeLikePattern(clean)}%`;
+      const r = await query(`
+        ${INVENTORY_SELECT}
+        WHERE ($1 = '' OR i.description ILIKE $2 ESCAPE E'\\\\' OR i.category ILIKE $2 ESCAPE E'\\\\'
+          OR i.subcategory ILIKE $2 ESCAPE E'\\\\' OR i.location ILIKE $2 ESCAPE E'\\\\'
+          OR COALESCE(i.notes, '') ILIKE $2 ESCAPE E'\\\\')
           AND ($3::text IS NULL OR i.status = $3)
           AND ($4::text IS NULL OR i.category = $4)
-        ORDER BY i.created_at DESC, i.id DESC\`, [clean, pattern, status || null, category || null]);
+        ORDER BY i.created_at DESC, i.id DESC`, [clean, pattern, status || null, category || null]);
       return r.rows.map(mapInventoryRow);
     },
     async findById(id) {
-      const r = await query(\`\${INVENTORY_SELECT} WHERE i.id = $1\`, [id]);
+      const r = await query(`${INVENTORY_SELECT} WHERE i.id = $1`, [id]);
       return mapInventoryRow(r.rows[0]);
     },
     async create({ id, description, category, subcategory, quantity = 0, unit, location, packDimension = null, status = "pending", image = null, notes = null, enteredAt, createdBy }) {
-      await query(\`
+      await query(`
         INSERT INTO inventory_items
           (id, description, category, subcategory, quantity, unit, location, pack_dimension,
            status, version, image, notes, entered_at, created_by)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,$11,$12,$13)\`,
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,$11,$12,$13)`,
       [id, description, category, subcategory, quantity, unit, location, packDimension || null, status, image || null, notes || null, enteredAt, createdBy]);
       return this.findById(id);
     },
@@ -415,10 +413,10 @@ export function createPostgresRepositories(pool) {
         id,
         fields.expectedVersion !== undefined ? Number(fields.expectedVersion) : null
       ];
-      const r = await query(\`
+      const r = await query(`
         UPDATE inventory_items SET description=$1, category=$2, subcategory=$3, unit=$4,
           location=$5, pack_dimension=$6, image=$7, notes=$8, version=version+1, updated_at=now()
-        WHERE id=$9 AND ($10::integer IS NULL OR version=$10) RETURNING id\`, values);
+        WHERE id=$9 AND ($10::integer IS NULL OR version=$10) RETURNING id`, values);
       if (!r.rowCount) {
         if (!(await this.findById(id))) return null;
         throw new ConflictError("Concurrent item update detected; please retry");
@@ -426,13 +424,13 @@ export function createPostgresRepositories(pool) {
       return this.findById(id);
     },
     async setQuantityAndStatus(id, { quantity, status, expectedQuantity = undefined, expectedVersion = undefined }) {
-      const r = await query(\`
+      const r = await query(`
         UPDATE inventory_items SET quantity=$1, status=COALESCE($2,status),
           version=version+1, updated_at=now()
         WHERE id=$3
           AND ($4::double precision IS NULL OR abs(quantity-$4) < 0.0001)
           AND ($5::integer IS NULL OR version=$5)
-        RETURNING id\`,
+        RETURNING id`,
       [quantity, status ?? null, id,
         expectedQuantity !== undefined ? Number(expectedQuantity) : null,
         expectedVersion !== undefined ? Number(expectedVersion) : null]);
@@ -447,21 +445,21 @@ export function createPostgresRepositories(pool) {
   const stockMovements = {
     async create({ id, inventoryItemId, movementType, quantity, quantityBefore, quantityAfter, sourceLocation = null, destinationLocation = null, reason, referenceType = null, referenceId = null, createdBy }) {
       const movementId = id || randomUUID();
-      await query(\`
+      await query(`
         INSERT INTO stock_movements
           (id, inventory_item_id, movement_type, quantity, quantity_before, quantity_after,
            source_location, destination_location, reason, reference_type, reference_id, created_by)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)\`,
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
       [movementId, inventoryItemId, movementType, quantity, quantityBefore, quantityAfter,
         sourceLocation || null, destinationLocation || null, reason, referenceType || null, referenceId || null, createdBy]);
       return this.findById(movementId);
     },
     async findById(id) {
-      const r = await query(\`\${MOVEMENT_SELECT} WHERE m.id=$1\`, [id]);
+      const r = await query(`${MOVEMENT_SELECT} WHERE m.id=$1`, [id]);
       return mapStockMovementRow(r.rows[0]);
     },
     async listByItemId(inventoryItemId) {
-      const r = await query(\`\${MOVEMENT_SELECT} WHERE m.inventory_item_id=$1 ORDER BY m.created_at DESC, m.id DESC\`, [inventoryItemId]);
+      const r = await query(`${MOVEMENT_SELECT} WHERE m.inventory_item_id=$1 ORDER BY m.created_at DESC, m.id DESC`, [inventoryItemId]);
       return r.rows.map(mapStockMovementRow);
     }
   };
@@ -469,51 +467,51 @@ export function createPostgresRepositories(pool) {
   const purchaseInvoices = {
     async list({ supplierId = null, status = null, search = "" } = {}) {
       const clean = String(search || "").trim();
-      const pattern = \`%\${escapeLikePattern(clean)}%\`;
-      const r = await query(\`
-        \${INVOICE_SELECT}
+      const pattern = `%${escapeLikePattern(clean)}%`;
+      const r = await query(`
+        ${INVOICE_SELECT}
         WHERE ($1::text IS NULL OR pi.supplier_id=$1)
           AND ($2::text IS NULL OR pi.status=$2)
-          AND ($3='' OR pi.invoice_number ILIKE $4 ESCAPE '\\\\'
-            OR s.name ILIKE $4 ESCAPE '\\\\' OR COALESCE(pi.notes,'') ILIKE $4 ESCAPE '\\\\')
-        ORDER BY pi.invoice_date DESC, pi.created_at DESC, pi.id DESC\`,
+          AND ($3='' OR pi.invoice_number ILIKE $4 ESCAPE E'\\\\'
+            OR s.name ILIKE $4 ESCAPE E'\\\\' OR COALESCE(pi.notes,'') ILIKE $4 ESCAPE E'\\\\')
+        ORDER BY pi.invoice_date DESC, pi.created_at DESC, pi.id DESC`,
       [supplierId || null, status || null, clean, pattern]);
       return r.rows.map(mapInvoiceRow);
     },
     async findById(id) {
-      const r = await query(\`\${INVOICE_SELECT} WHERE pi.id=$1\`, [id]);
+      const r = await query(`${INVOICE_SELECT} WHERE pi.id=$1`, [id]);
       return mapInvoiceRow(r.rows[0]);
     },
     async findByInvoiceNumber(invoiceNumber) {
-      const r = await query(\`\${INVOICE_SELECT} WHERE pi.invoice_number=$1\`, [invoiceNumber]);
+      const r = await query(`${INVOICE_SELECT} WHERE pi.invoice_number=$1`, [invoiceNumber]);
       return mapInvoiceRow(r.rows[0]);
     },
     async listByItemId(inventoryItemId) {
-      const r = await query(\`
+      const r = await query(`
         SELECT DISTINCT pi.*, s.name AS supplier_name
         FROM purchase_invoices pi JOIN suppliers s ON s.id=pi.supplier_id
         JOIN purchase_invoice_lines l ON l.invoice_id=pi.id
         WHERE l.inventory_item_id=$1
-        ORDER BY pi.created_at DESC, pi.id DESC\`, [inventoryItemId]);
+        ORDER BY pi.created_at DESC, pi.id DESC`, [inventoryItemId]);
       return r.rows.map(mapInvoiceRow);
     },
     async findLatestByItemId(inventoryItemId) {
-      const r = await query(\`
+      const r = await query(`
         SELECT pi.*, s.name AS supplier_name
         FROM purchase_invoices pi JOIN suppliers s ON s.id=pi.supplier_id
         JOIN purchase_invoice_lines l ON l.invoice_id=pi.id
         WHERE l.inventory_item_id=$1
-        ORDER BY pi.created_at DESC, pi.id DESC LIMIT 1\`, [inventoryItemId]);
+        ORDER BY pi.created_at DESC, pi.id DESC LIMIT 1`, [inventoryItemId]);
       return mapInvoiceRow(r.rows[0]);
     },
     async create({ id, invoiceNumber, invoiceDate, supplierId, purchaseMethod, subtotal, discount, taxAmount, otherCharges, totalAmount, status = "pending", notes = null, createdBy = null }) {
-      const invoiceId = id || \`INV-\${randomUUID().slice(0, 8).toUpperCase()}\`;
+      const invoiceId = id || `INV-${randomUUID().slice(0, 8).toUpperCase()}`;
       try {
-        await query(\`
+        await query(`
           INSERT INTO purchase_invoices
             (id, invoice_number, invoice_date, supplier_id, purchase_method, subtotal, discount,
              tax_amount, other_charges, total_amount, status, version, notes, created_by)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1,$12,$13)\`,
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1,$12,$13)`,
         [invoiceId, invoiceNumber, invoiceDate, supplierId, purchaseMethod, subtotal, discount, taxAmount, otherCharges, totalAmount, status, notes || null, createdBy || null]);
         return this.findById(invoiceId);
       } catch (error) {
@@ -525,11 +523,11 @@ export function createPostgresRepositories(pool) {
       const existing = await this.findById(id);
       if (!existing) return null;
       try {
-        const r = await query(\`
+        const r = await query(`
           UPDATE purchase_invoices SET invoice_number=$1, invoice_date=$2, supplier_id=$3,
             purchase_method=$4, subtotal=$5, discount=$6, tax_amount=$7, other_charges=$8,
             total_amount=$9, status=$10, notes=$11, version=version+1, updated_at=now()
-          WHERE id=$12 AND ($13::integer IS NULL OR version=$13) RETURNING id\`,
+          WHERE id=$12 AND ($13::integer IS NULL OR version=$13) RETURNING id`,
         [
           fields.invoiceNumber !== undefined ? fields.invoiceNumber : existing.invoiceNumber,
           fields.invoiceDate !== undefined ? fields.invoiceDate : existing.invoiceDate,
@@ -565,12 +563,12 @@ export function createPostgresRepositories(pool) {
     async insertLines(invoiceId, lines) {
       return transactionManager.runInTransaction(async () => {
         for (const line of lines) {
-          await query(\`
+          await query(`
             INSERT INTO purchase_invoice_lines
               (id, invoice_id, inventory_item_id, description, invoiced_quantity, unit,
                unit_price, discount, tax_amount, line_total, received_quantity, verification_status)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)\`,
-          [line.id || \`LINE-\${randomUUID().slice(0, 8).toUpperCase()}\`, invoiceId,
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+          [line.id || `LINE-${randomUUID().slice(0, 8).toUpperCase()}`, invoiceId,
             line.inventoryItemId, line.description, line.invoicedQuantity, line.unit,
             line.unitPrice, line.discount ?? 0, line.taxAmount ?? 0, line.lineTotal,
             line.receivedQuantity ?? null, line.verificationStatus || "pending"]);
@@ -591,14 +589,14 @@ export function createPostgresRepositories(pool) {
     async addPayment({ id, invoiceId, paymentDate, paymentMethod, paymentSource, amount, transactionReference = null, createdBy = null }) {
       const paymentId = id || randomUUID();
       try {
-        await query(\`
+        await query(`
           INSERT INTO payments
             (id, invoice_id, payment_date, payment_method, payment_source, amount, transaction_reference, created_by)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)\`,
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
         [paymentId, invoiceId, paymentDate, paymentMethod, paymentSource, amount, transactionReference || null, createdBy || null]);
       } catch (error) {
         if (isUniqueViolation(error)) {
-          throw new ConflictError(\`Duplicate payment transaction reference '\${transactionReference}' already exists on this invoice\`);
+          throw new ConflictError(`Duplicate payment transaction reference '${transactionReference}' already exists on this invoice`);
         }
         throw error;
       }
@@ -626,10 +624,10 @@ export function createPostgresRepositories(pool) {
       return transactionManager.runInTransaction(async () => {
         const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
         await query("DELETE FROM idempotency_keys WHERE expires_at <= now()");
-        const existingResult = await query(\`
+        const existingResult = await query(`
           SELECT * FROM idempotency_keys
           WHERE user_id=$1 AND method=$2 AND path=$3 AND idempotency_key=$4
-          FOR UPDATE\`, [userId, method, path, key]);
+          FOR UPDATE`, [userId, method, path, key]);
         const existing = existingResult.rows[0];
         if (existing) {
           if (existing.request_hash !== requestHash) return { state: "conflict" };
@@ -640,23 +638,23 @@ export function createPostgresRepositories(pool) {
             };
           }
           if (existing.status === "in_progress") return { state: "in_progress" };
-          await query(\`
+          await query(`
             UPDATE idempotency_keys SET status='in_progress', error_message=NULL,
-              updated_at=now(), expires_at=$1 WHERE id=$2\`, [expiresAt, existing.id]);
+              updated_at=now(), expires_at=$1 WHERE id=$2`, [expiresAt, existing.id]);
           return { state: "acquired", id: existing.id };
         }
-        const id = \`IDEM-\${randomUUID().slice(0, 12).toUpperCase()}\`;
-        const inserted = await query(\`
+        const id = `IDEM-${randomUUID().slice(0, 12).toUpperCase()}`;
+        const inserted = await query(`
           INSERT INTO idempotency_keys
             (id, idempotency_key, method, path, user_id, request_hash, status, expires_at)
           VALUES ($1,$2,$3,$4,$5,$6,'in_progress',$7)
           ON CONFLICT (user_id, method, path, idempotency_key) DO NOTHING
-          RETURNING id\`, [id, key, method, path, userId, requestHash, expiresAt]);
+          RETURNING id`, [id, key, method, path, userId, requestHash, expiresAt]);
         if (inserted.rows[0]) return { state: "acquired", id };
-        const raced = await query(\`
+        const raced = await query(`
           SELECT * FROM idempotency_keys
           WHERE user_id=$1 AND method=$2 AND path=$3 AND idempotency_key=$4
-          FOR UPDATE\`, [userId, method, path, key]);
+          FOR UPDATE`, [userId, method, path, key]);
         const row = raced.rows[0];
         if (!row || row.request_hash !== requestHash) return { state: "conflict" };
         if (row.status === "completed") {
@@ -666,26 +664,26 @@ export function createPostgresRepositories(pool) {
       });
     },
     async complete({ key, method, path, userId, responseStatus, responseBody }) {
-      await query(\`
+      await query(`
         UPDATE idempotency_keys SET status='completed', response_status=$1, response_body=$2,
           error_message=NULL, updated_at=now()
-        WHERE user_id=$3 AND method=$4 AND path=$5 AND idempotency_key=$6\`,
+        WHERE user_id=$3 AND method=$4 AND path=$5 AND idempotency_key=$6`,
       [Number(responseStatus || 200), JSON.stringify(responseBody ?? null), userId, method, path, key]);
     },
     async fail({ key, method, path, userId, errorMessage = null }) {
-      await query(\`
+      await query(`
         UPDATE idempotency_keys SET status='failed', error_message=$1, updated_at=now()
-        WHERE user_id=$2 AND method=$3 AND path=$4 AND idempotency_key=$5 AND status='in_progress'\`,
+        WHERE user_id=$2 AND method=$3 AND path=$4 AND idempotency_key=$5 AND status='in_progress'`,
       [errorMessage ? String(errorMessage).slice(0, 500) : null, userId, method, path, key]);
     }
   };
 
   const operationJournal = {
-    async begin({ id = \`OP-\${randomUUID().slice(0, 12).toUpperCase()}\`, operationType, entityType = null, entityId = null, idempotencyKey = null, payload = null, createdBy = null }) {
-      await query(\`
+    async begin({ id = `OP-${randomUUID().slice(0, 12).toUpperCase()}`, operationType, entityType = null, entityId = null, idempotencyKey = null, payload = null, createdBy = null }) {
+      await query(`
         INSERT INTO operation_journal
           (id, operation_type, entity_type, entity_id, idempotency_key, status, payload_json, created_by)
-        VALUES ($1,$2,$3,$4,$5,'pending',$6,$7)\`,
+        VALUES ($1,$2,$3,$4,$5,'pending',$6,$7)`,
       [id, operationType, entityType, entityId, idempotencyKey, payload ? JSON.stringify(payload) : null, createdBy]);
       const r = await query("SELECT * FROM operation_journal WHERE id=$1", [id]);
       return mapJournalRow(r.rows[0]);
@@ -715,12 +713,12 @@ export function createPostgresRepositories(pool) {
   };
 
   const auditLogs = {
-    async record({ id = \`AUD-\${randomUUID().slice(0, 12).toUpperCase()}\`, userId = null, username = null, userRole = null, operationType, entityType = null, entityId = null, category = null, previousValue = null, newValue = null, status = "success", errorMessage = null, ipAddress = null }) {
-      await query(\`
+    async record({ id = `AUD-${randomUUID().slice(0, 12).toUpperCase()}`, userId = null, username = null, userRole = null, operationType, entityType = null, entityId = null, category = null, previousValue = null, newValue = null, status = "success", errorMessage = null, ipAddress = null }) {
+      await query(`
         INSERT INTO audit_logs
           (id, user_id, username, user_role, operation_type, entity_type, entity_id, category,
            previous_value_json, new_value_json, status, error_message, ip_address)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)\`,
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
       [id, userId, username, userRole, operationType, entityType, entityId, category,
         previousValue !== null && previousValue !== undefined ? JSON.stringify(previousValue) : null,
         newValue !== null && newValue !== undefined ? JSON.stringify(newValue) : null,
@@ -732,14 +730,14 @@ export function createPostgresRepositories(pool) {
     },
     async list({ userId = null, operationType = null, entityType = null, entityId = null, status = null, limit = 100 } = {}) {
       const capped = Math.min(500, Math.max(1, Number(limit || 100)));
-      const r = await query(\`
+      const r = await query(`
         SELECT * FROM audit_logs
         WHERE ($1::text IS NULL OR user_id=$1)
           AND ($2::text IS NULL OR operation_type=$2)
           AND ($3::text IS NULL OR entity_type=$3)
           AND ($4::text IS NULL OR entity_id=$4)
           AND ($5::text IS NULL OR status=$5)
-        ORDER BY created_at DESC, id DESC LIMIT $6\`,
+        ORDER BY created_at DESC, id DESC LIMIT $6`,
       [userId || null, operationType || null, entityType || null, entityId || null, status || null, capped]);
       return r.rows.map(mapAuditRow);
     }
