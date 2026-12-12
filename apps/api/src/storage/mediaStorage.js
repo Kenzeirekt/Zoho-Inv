@@ -6,13 +6,15 @@ const DATA_URL_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9
 /**
  * Storage abstraction separating binary media objects from relational database columns.
  * - `local`: Preserves base64 data URLs / HTTPS URLs directly in development SQLite.
- * - `stratus`: Stores images in Zoho Catalyst Stratus buckets (replacing sunset File Store)
- *   so Catalyst Data Store only stores compact object keys (< 255 chars vs Data Store's 10k char Text limit).
+ * - `stratus`: Stores images in Zoho Catalyst Stratus buckets.
+ * - `supabase`: Stores images in a private Supabase Storage bucket and returns object keys.
  */
 export function createMediaStorage({
   adapter = process.env.MEDIA_STORAGE_ADAPTER || "local",
   stratusBucket = process.env.CATALYST_STRATUS_BUCKET || "stockwise-media",
-  getCatalystApp = null
+  getCatalystApp = null,
+  supabaseUrl = process.env.SUPABASE_URL || process.env.SUPABASE_PROJECT_URL || "",
+  supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || ""
 } = {}) {
   async function persistItemImage(imageValue, itemId) {
     if (!imageValue) return null;
@@ -21,7 +23,7 @@ export function createMediaStorage({
     }
 
     if (adapter === "supabase") {
-      if (/^https:\/\//i.test(imageValue) && !imageValue.startsWith(supabaseUrl)) return imageValue;
+      if (/^https:\/\//i.test(imageValue)) return imageValue;
       const match = String(imageValue).match(DATA_URL_RE);
       if (!match) {
         if (/^supabase-storage:\/\//i.test(imageValue)) return imageValue;
