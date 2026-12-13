@@ -696,6 +696,39 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     assert.equal(putComplete.json.totalAmount, 1000);
     assert.equal(putComplete.json.outstandingBalance, 0);
 
+    // Once reconciled, neither item-specific reconciliation method nor the
+    // generic invoice update route may rewrite the original intake.
+    const finalizedDetail = await apiReq(`/api/items/${createdFoodItemId}`, { headers: catAuth });
+    assert.equal(finalizedDetail.status, 200);
+    assert.equal(finalizedDetail.json.item.status, "finalized");
+    const finalizedInvoice = finalizedDetail.json.invoices.find((invoice) => invoice.status === "reconciled");
+    assert.ok(finalizedInvoice, "Expected reconciled invoice for finalized intake");
+
+    for (const method of ["POST", "PUT"]) {
+      const blockedReconciliation = await apiReq(`/api/items/${createdFoodItemId}/reconciliation`, {
+        method,
+        headers: catAuth,
+        body: JSON.stringify({
+          invoiceNumber: testInvoiceNumber,
+          invoiceDate: "2026-12-12",
+          supplier: "Sharma Traders",
+          purchaseMethod: "Direct Supplier",
+          unitPrice: 100,
+          verifiedQuantity: 10,
+          status: "pending",
+          payments: []
+        })
+      });
+      assert.equal(blockedReconciliation.status, 409);
+    }
+
+    const blockedInvoiceEdit = await apiReq(`/api/invoices/${finalizedInvoice.id}`, {
+      method: "PUT",
+      headers: mgrAuth,
+      body: JSON.stringify({ notes: "Attempted post-finalization edit" })
+    });
+    assert.equal(blockedInvoiceEdit.status, 409);
+
     const badAdj = await apiReq(`/api/items/${createdFoodItemId}/adjustments`, {
       method: "POST",
       headers: catAuth,
