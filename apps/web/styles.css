@@ -752,14 +752,9 @@ tbody tr:hover { background: #f8fbfa; }
 
 
 /* Desktop and tablet web application layout (Capacitor keeps the native phone layout) */
-@media (min-width: 768px) {
-  /* Reserve horizontal space for the fixed desktop navigation rail. */
-  .phone-screen {
-    margin-left: 224px;
-    width: calc(100% - 224px);
-    min-width: 0;
-  }
+.desktop-brand { display: none; }
 
+@media (min-width: 768px) {
   .simulator-canvas {
     display: block;
     min-height: 100vh;
@@ -781,22 +776,62 @@ tbody tr:hover { background: #f8fbfa; }
   }
 
   .phone-top-spacer,
-  .phone-home-indicator {
+  .phone-home-indicator { display: none; }
+
+  /* Full-width fixed header sits above the side navigation. */
+  .mobile-topbar {
+    position: sticky;
+    top: 0;
+    z-index: 60;
+    width: 100%;
+    height: 78px;
+    min-height: 78px;
+    padding: 12px 34px 12px 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 28px;
+  }
+
+  .desktop-brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    flex: 0 0 224px;
+    min-width: 0;
+    color: #fff;
+    font-size: 18px;
+    font-weight: 800;
+    letter-spacing: -.35px;
+  }
+
+  .desktop-brand .brand-mark {
+    width: 38px;
+    height: 38px;
+    display: grid;
+    place-items: center;
+    border: 1.5px solid rgba(255,255,255,.72);
+    border-radius: 50%;
+    font-size: 16px;
+    font-weight: 800;
+  }
+
+  .mobile-topbar-title {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .mobile-topbar-title > .brand-mark,
+  .mobile-topbar-title > div[style*="min-width:0"] > div:first-child {
     display: none;
   }
 
-  .mobile-topbar {
-    min-height: 78px;
-    padding: 14px 34px;
-    position: sticky;
-    top: 0;
-  }
-
-  .mobile-topbar-title h2 {
-    font-size: 20px;
-  }
+  .mobile-topbar-title h2 { font-size: 19px; }
 
   .phone-screen {
+    margin-left: 224px;
+    width: calc(100% - 224px);
+    min-width: 0;
     overflow: visible;
     min-height: calc(100vh - 78px);
     padding-bottom: 28px;
@@ -808,13 +843,16 @@ tbody tr:hover { background: #f8fbfa; }
     padding: 30px 38px 56px;
   }
 
+  /* Navigation starts below the header, so it never covers the brand or page title. */
   .mobile-tab-bar {
     position: fixed;
     z-index: 50;
-    inset: 0 auto 0 0;
+    top: 78px;
+    bottom: 0;
+    left: 0;
     width: 224px;
-    height: 100vh;
-    padding: 88px 14px 24px;
+    height: calc(100vh - 78px);
+    padding: 22px 14px 24px;
     display: flex;
     flex-direction: column;
     align-items: stretch;
@@ -842,39 +880,16 @@ tbody tr:hover { background: #f8fbfa; }
     background: rgba(255,255,255,.16);
   }
 
-  .tab-icon {
-    width: 22px;
-    font-size: 20px;
-    text-align: center;
-  }
-
-  .tab-label {
-    margin: 0;
-    font-size: 13px;
-  }
-
-  .tab-badge {
-    position: static;
-    margin-left: auto;
-  }
-
-  .toast {
-    right: 28px;
-    bottom: 24px;
-  }
-
-  .auth-card {
-    width: min(100%, 560px);
-    margin: 30px auto;
-    padding: 30px;
-  }
+  .tab-icon { width: 22px; font-size: 20px; text-align: center; }
+  .tab-label { margin: 0; font-size: 13px; }
+  .tab-badge { position: static; margin-left: auto; }
+  .toast { right: 28px; bottom: 24px; }
+  .auth-card { width: min(100%, 560px); margin: 30px auto; padding: 30px; }
 }
 
 @media (min-width: 768px) and (max-width: 1024px) {
-  .phone-screen {
-    margin-left: 190px;
-    width: calc(100% - 190px);
-  }
+  .desktop-brand { flex-basis: 190px; }
+  .phone-screen { margin-left: 190px; width: calc(100% - 190px); }
   .mobile-tab-bar { width: 190px; }
   .mobile-content { padding: 24px 26px 48px; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
