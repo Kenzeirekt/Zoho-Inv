@@ -892,9 +892,12 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
       headers: catAuth,
       body: JSON.stringify({ description: "Basmati Rice Renamed v2", unit: "sack" })
     });
-    assert.equal(renameItem.status, 200);
-    assert.equal(renameItem.json.description, "Basmati Rice Renamed v2");
-    assert.equal(renameItem.json.unit, "sack");
+    assert.equal(renameItem.status, 409);
+    assert.match(renameItem.json.error || renameItem.json.message || "", /finalized/i);
+    const itemAfterBlockedRename = await apiReq(`/api/items/${createdFoodItemId}`, { headers: catAuth });
+    assert.equal(itemAfterBlockedRename.status, 200);
+    assert.equal(itemAfterBlockedRename.json.item.description, "Basmati Rice");
+    assert.equal(itemAfterBlockedRename.json.item.unit, "kg");
 
     const invAfterRename = await apiReq(`/api/invoices/${multiLineInvoiceId}`, { headers: catAuth });
     assert.equal(invAfterRename.status, 200);
