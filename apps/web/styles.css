@@ -753,6 +753,13 @@ tbody tr:hover { background: #f8fbfa; }
 
 /* Desktop and tablet web application layout (Capacitor keeps the native phone layout) */
 @media (min-width: 768px) {
+  /* Reserve horizontal space for the fixed desktop navigation rail. */
+  .phone-screen {
+    margin-left: 224px;
+    width: calc(100% - 224px);
+    min-width: 0;
+  }
+
   .simulator-canvas {
     display: block;
     min-height: 100vh;
@@ -864,6 +871,10 @@ tbody tr:hover { background: #f8fbfa; }
 }
 
 @media (min-width: 768px) and (max-width: 1024px) {
+  .phone-screen {
+    margin-left: 190px;
+    width: calc(100% - 190px);
+  }
   .mobile-tab-bar { width: 190px; }
   .mobile-content { padding: 24px 26px 48px; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
