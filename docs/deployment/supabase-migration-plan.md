@@ -1,6 +1,6 @@
 # Stockwise Supabase migration plan
 
-Status: Supabase project created and initial schema applied; application adapter and deployment are still pending. No application data has been migrated and no public deployment has been made.
+Status: PostgreSQL repository adapter is now wired behind `REPOSITORY_ADAPTER=postgres`; CI is running on the wiring commits. Live PostgreSQL application-path testing, final adapter hardening, deployment configuration, and cutover are still pending. No application data has been migrated and no public deployment has been made.
 
 ## Selected target
 
@@ -17,6 +17,7 @@ Status: Supabase project created and initial schema applied; application adapter
 - Project status verified as `ACTIVE_HEALTHY`.
 - Initial migration `initial_stockwise_schema` applied; a separate `app_schema_migrations` ledger now records PostgreSQL baseline version 1 (`20261212192732_initial_stockwise_schema`).
 - The migration ledger was added as a follow-up migration (`20261213120000_add_migration_ledger.sql`) because the original schema was already applied before a ledger existed. Do not mark the five SQLite migration versions as individually applied; this is a PostgreSQL baseline, not a replay of SQLite migration history.
+- RLS is now enabled on `app_schema_migrations` with no client policies; `anon` and `authenticated` privileges are revoked. Latest critical security check returned no findings.
 - 13 application tables created; RLS enabled on each; direct `anon`/`authenticated` table access revoked.
 - Private Storage bucket `stockwise-media` created (5 MB image limit).
 - Schema/table and migration history were re-read after application. Supabase security/performance/health issue checks completed with no reported issues after fixing the audit trigger search path.
@@ -33,7 +34,7 @@ Status: Supabase project created and initial schema applied; application adapter
 
 ## Required migration work
 
-1. Add a PostgreSQL repository adapter implementing the complete contract in `contract.js`. This remains the primary blocker; the application still cannot use Supabase as its repository adapter.
+1. PostgreSQL repository adapter now implements the 11 repository namespaces and is selectable using `REPOSITORY_ADAPTER=postgres`. It creates a server-side `pg` pool from `DATABASE_URL` (or `SUPABASE_DB_URL`) and closes it on SIGTERM/SIGINT. This is wiring, not runtime parity sign-off; the adapter still needs a real PostgreSQL integration test pass.
 2. Add versioned PostgreSQL migrations for all entities:
    - users, sessions
    - categories, subcategories
@@ -62,6 +63,22 @@ Status: Supabase project created and initial schema applied; application adapter
 - The Vercel frontend must contain only the public Supabase project URL/anon key if it ever needs them; with the chosen architecture, the frontend should call the Express API and need not access Supabase directly.
 - Keep secrets only in the hosting provider's environment settings.
 - Maintain independent encrypted database exports/backups because the free tier does not provide the same backup guarantees as paid plans.
+
+## Render API environment (when ready to deploy)
+
+Set these values in the Render service environment, never in source control:
+
+- `REPOSITORY_ADAPTER=postgres`
+- `DATABASE_URL` = Supabase PostgreSQL connection string using the project's Session Pooler host/port and database user. Keep the password only in Render secrets.
+- `PGSSLMODE=require`
+- `PG_POOL_MAX=5`
+- `MEDIA_STORAGE_ADAPTER=supabase`
+- `SUPABASE_URL=https://ughsvdwnaxusnrkcgqne.supabase.co`
+- `SUPABASE_SERVICE_ROLE_KEY` = server-only Supabase service-role/secret key.
+- `SEED_SAMPLE_DATA=false`
+- `CORS_ORIGINS` = exact deployed Vercel frontend origin(s), comma-separated.
+
+Do not set `DATABASE_URL` or `SUPABASE_SERVICE_ROLE_KEY` as Vercel `VITE_` variables. The browser and APK must communicate only with the Express API. Render's `PORT` is supplied by the platform. Use the Supabase Session Pooler connection details shown in the Supabase dashboard; do not paste the connection string into chat or commit it.
 
 ## Safe rollout sequence
 
