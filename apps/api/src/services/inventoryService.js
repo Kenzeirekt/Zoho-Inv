@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { canAccessCategory, isBusinessWideRole } from "../auth.js";
-import { ForbiddenError, NotFoundError, ValidationError } from "../errors.js";
+import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "../errors.js";
 import { round2 } from "../utils/math.js";
 import { MOVEMENT_TYPES } from "./stockMovementService.js";
 
@@ -190,6 +190,11 @@ export function createInventoryService(repos, stockMovementService, mediaStorage
       }
       if (!canAccessCategory(user, existing.category)) {
         throw new ForbiddenError("Access denied for this item's category");
+      }
+      if (existing.status === "finalized") {
+        throw new ConflictError(
+          "This intake has been finalized and its original item details cannot be edited. Record a separate stock adjustment with a reason if a quantity correction is needed."
+        );
       }
 
       const nextCategory = updates.category ?? existing.category;
