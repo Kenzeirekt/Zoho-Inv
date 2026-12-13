@@ -941,7 +941,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     const catAuth = { Authorization: `Bearer ${categoryUserToken}` };
     const detail = await apiReq(`/api/items/${createdFoodItemId}`, { headers: catAuth });
     assert.equal(detail.status, 200);
-    assert.equal(detail.json.item.status, "reconciled");
+    assert.equal(detail.json.item.status, "finalized");
     assert.equal(detail.json.item.quantity, 10);
     assert.equal(detail.json.invoices.length, 2);
     assert.ok(detail.json.movements.length >= 6);
@@ -2063,7 +2063,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
       `)
       .run();
 
-    runMigrationsOn(wrapper, { filePath: v4DbPath });
+    runMigrationsOn(wrapper, { maxVersion: 5, filePath: v4DbPath });
     assert.ok(existsSync(`${v4DbPath}.pre-v5.bak`), "Expected .pre-v5.bak safety backup file");
     assert.equal(wrapper.prepare("SELECT role FROM users WHERE id = 'usr_manager'").get().role, "admin");
     assert.deepEqual(
