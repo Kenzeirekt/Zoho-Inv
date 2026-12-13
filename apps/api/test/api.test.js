@@ -701,6 +701,12 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     const finalizedDetail = await apiReq(`/api/items/${createdFoodItemId}`, { headers: catAuth });
     assert.equal(finalizedDetail.status, 200);
     assert.equal(finalizedDetail.json.item.status, "finalized");
+    const blockedMetadataEdit = await apiReq(`/api/items/${createdFoodItemId}`, {
+      method: "PATCH",
+      headers: mgrAuth,
+      body: JSON.stringify({ description: "Attempted finalized intake edit" })
+    });
+    assert.equal(blockedMetadataEdit.status, 409);
     const finalizedInvoice = finalizedDetail.json.invoices.find((invoice) => invoice.status === "reconciled");
     assert.ok(finalizedInvoice, "Expected reconciled invoice for finalized intake");
 
