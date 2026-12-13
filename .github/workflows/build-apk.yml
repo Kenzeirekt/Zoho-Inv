@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build-android:
-    name: Build Capacitor Android test APK
+    name: Build Capacitor Android APK
     runs-on: ubuntu-latest
     env:
       VITE_STOCKWISE_API_BASE: https://stockwise-api-li1n.onrender.com
@@ -57,18 +57,43 @@ jobs:
           sed -i "s/versionCode 1/versionCode ${VERSION_CODE}/" mobile/android/app/build.gradle
           sed -i "s/versionName \"1.0\"/versionName \"${VERSION}\"/" mobile/android/app/build.gradle
 
+      - name: Prepare Android release signing
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$ANDROID_KEYSTORE_BASE64" || { echo "::error::Missing ANDROID_KEYSTORE_BASE64 repository secret."; exit 1; }
+          test -n "${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" || { echo "::error::Missing ANDROID_KEYSTORE_PASSWORD repository secret."; exit 1; }
+          test -n "${{ secrets.ANDROID_KEY_ALIAS }}" || { echo "::error::Missing ANDROID_KEY_ALIAS repository secret."; exit 1; }
+          test -n "${{ secrets.ANDROID_KEY_PASSWORD }}" || { echo "::error::Missing ANDROID_KEY_PASSWORD repository secret."; exit 1; }
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > mobile/android/app/stockwise-release.keystore
+          test -s mobile/android/app/stockwise-release.keystore
+
       - name: Build Android APK
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/mobile/android/app/stockwise-release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           cd mobile/android
           chmod +x gradlew
-          ./gradlew assembleDebug
-          test -f app/build/outputs/apk/debug/app-debug.apk
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ./gradlew assembleRelease
+            APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          else
+            ./gradlew assembleDebug
+            APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          test -f "$APK_PATH"
+          mkdir -p ../../dist-apk
+          cp "$APK_PATH" ../../dist-apk/Stockwise-${GITHUB_REF_NAME}.apk
 
       - name: Upload APK Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: stockwise-${{ github.ref_name }}-android-test-apk
-          path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          name: stockwise-${{ github.run_number }}-android-apk
+          path: dist-apk/Stockwise-${{ github.ref_name }}.apk
           if-no-files-found: error
           retention-days: 30
 
@@ -78,4 +103,4 @@ jobs:
         with:
           name: Stockwise ${{ github.ref_name }}
           generate_release_notes: true
-          files: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          files: dist-apk/Stockwise-${{ github.ref_name }}.apk
