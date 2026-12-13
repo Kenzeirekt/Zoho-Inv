@@ -46,3 +46,29 @@ npm run android --workspace mobile
 
 - The offline sync queue and cached inventory in `apps/web` are scoped per signed-in `user.id`, and queued sync halts immediately on `401` / `403` responses without replaying mutations under another user's session.
 - `mobile/capacitor.config.json` sets `server.cleartext: false` (`androidScheme: "https"`) and `mobile/android/app/src/main/AndroidManifest.xml` sets `android:allowBackup="false"`. Production web and Android builds require an HTTPS backend API URL (`VITE_STOCKWISE_API_BASE` or Server Connection), while local HTTP loopback development remains usable. Avoid persisting bearer tokens outside encrypted Android Keystore storage for public Play Store releases.
+
+
+## Cross-device web and Android testing
+
+- The same Vite frontend bundle is used by the desktop/mobile browser and the Capacitor Android app.
+- On screens 768px and wider, the browser uses a full-width workspace with a left navigation rail; narrow browser windows and Android keep the touch-first layout.
+- Vercel builds the browser version. Set `VITE_STOCKWISE_API_BASE=https://stockwise-api-li1n.onrender.com` in the Vercel project for Production and Preview.
+- Build an installable Android debug/test APK locally (Node.js, Java 21, and Android SDK required):
+
+  ```bash
+  npm install
+  npm run build:android:debug
+  ```
+
+  APK output: `mobile/android/app/build/outputs/apk/debug/app-debug.apk`.
+
+### Versioned APK test releases
+
+Push a version tag such as `v0.2.0` to trigger the Android release workflow:
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The workflow runs the API tests, builds the shared Vite frontend with the production API URL, syncs Capacitor, builds a versioned Android debug-signed APK, and attaches it to a GitHub Release. This APK is suitable for internal device testing and sideloading. A Play Store / public production release should use a private upload keystore and signing secrets; never commit the keystore or passwords to the repository.
