@@ -179,10 +179,6 @@ export function createInventoryService(repos, stockMovementService, mediaStorage
     if (!canAccessCategory(user, existingPreCheck.category)) {
       throw new ForbiddenError("Access denied for this item's category");
     }
-    if (updates.image !== undefined && mediaStorage) {
-      nextImage = await mediaStorage.persistItemImage(updates.image, itemId);
-    }
-
     const updated = await repos.transactionManager.runInTransaction(async () => {
       const existing = await repos.inventory.findById(itemId);
       if (!existing) {
@@ -191,15 +187,17 @@ export function createInventoryService(repos, stockMovementService, mediaStorage
       if (!canAccessCategory(user, existing.category)) {
         throw new ForbiddenError("Access denied for this item's category");
       }
+      const nextCategory = updates.category ?? existing.category;
+      if (!canAccessCategory(user, nextCategory)) {
+        throw new ForbiddenError(`Access denied for category '${nextCategory}'`);
+      }
       if (existing.status === "finalized") {
         throw new ConflictError(
           "This intake has been finalized and its original item details cannot be edited. Record a separate stock adjustment with a reason if a quantity correction is needed."
         );
       }
-
-      const nextCategory = updates.category ?? existing.category;
-      if (!canAccessCategory(user, nextCategory)) {
-        throw new ForbiddenError(`Access denied for category '${nextCategory}'`);
+      if (updates.image !== undefined && mediaStorage) {
+        nextImage = await mediaStorage.persistItemImage(updates.image, itemId);
       }
       if (!(await repos.categories.exists(nextCategory))) {
         throw new ValidationError(`Unknown category: ${nextCategory}`);
