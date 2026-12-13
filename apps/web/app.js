@@ -532,6 +532,10 @@ function renderMobileShell(pendingCount) {
         <div class="phone-top-spacer" aria-hidden="true"></div>
 
         <div class="mobile-topbar">
+          <div class="desktop-brand" aria-label="Stockwise">
+            <div class="brand-mark">S</div>
+            <span>Stockwise</span>
+          </div>
           <div class="mobile-topbar-title">
             ${state.page === "reconciliation"
               ? `<button type="button" class="button secondary" style="min-height:32px;padding:4px 8px;font-size:12px" data-page="selection">←</button>`
