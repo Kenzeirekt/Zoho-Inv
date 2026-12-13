@@ -126,10 +126,13 @@ function resolveInitialApiBaseUrl() {
   } catch (_) {}
 
   const envBase = (typeof import.meta !== "undefined" && import.meta.env?.VITE_STOCKWISE_API_BASE) || "";
+  const runtimeContext = getWebRuntimeContext();
+  // On native installs, the API URL compiled into the APK is authoritative.
+  // This prevents stale per-device settings from sending an updated APK to an old server.
   const resolved = resolveInitialServerUrl({
-    savedUrl: saved,
-    envUrl: envBase,
-    runtimeContext: getWebRuntimeContext()
+    savedUrl: runtimeContext.isNative ? "" : saved,
+    envUrl: envBase || (runtimeContext.isNative ? saved : ""),
+    runtimeContext
   });
 
   if (resolved.clearedInvalidSavedUrl) {
@@ -2140,11 +2143,21 @@ async function bootstrapAuthState() {
 }
 
 if (typeof window !== "undefined") {
-  window.addEventListener("online", () => {
-    if (state.authToken && state.syncQueue.length > 0) {
-      flushSyncQueue().catch(() => {});
+  const resumeSync = () => {
+    if (document.visibilityState === "hidden") return;
+    if (state.authToken && state.user?.id) {
+      refreshAppData()
+        .then(() => {
+          if (state.syncQueue.length > 0) return flushSyncQueue();
+          render();
+        })
+        .catch(() => {});
     }
-  });
+  };
+  window.addEventListener("online", resumeSync);
+  window.addEventListener("focus", resumeSync);
+  window.addEventListener("pageshow", resumeSync);
+  document.addEventListener("visibilitychange", resumeSync);
 }
 
 bootstrapAuthState();
