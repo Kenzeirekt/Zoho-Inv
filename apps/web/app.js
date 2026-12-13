@@ -728,7 +728,7 @@ function dashboardPage() {
     </div>
 
     <div class="panel" style="padding:14px">
-      ${items.filter((item) => item.status === "pending").slice(0, 6).map(mobileItemRow).join("") || '<div class="empty">All items are reconciled!</div>'}
+      ${items.filter((item) => item.status === "pending").slice(0, 6).map(mobileItemRow).join("") || '<div class="empty">All intake items are finalized!</div>'}
     </div>
   `;
 }
@@ -744,15 +744,15 @@ function mobileItemRow(item) {
             <div class="item-meta">${esc(item.category)} · ${esc(item.subcategory)} · ${esc(item.location)}${item.packDimension ? ` · ${esc(item.packDimension)}` : ""}</div>
           </div>
         </div>
-        <span class="badge ${item.status}">${item.status === "pending" ? "Pending" : "Reconciled"}</span>
+        <span class="badge ${item.status === "pending" ? "pending" : "reconciled"}">${item.status === "pending" ? "Pending" : "Finalized"}</span>
       </div>
       <div class="mobile-card-body">
         <div>
           <span style="font-size:11px;color:var(--muted);font-weight:600">Stock:</span>
           <strong style="font-size:14px;color:var(--ink);font-variant-numeric:tabular-nums">${item.quantity} ${esc(item.unit)}</strong>
         </div>
-        <button type="button" class="button ${item.status === "pending" ? "primary" : "secondary"}" style="min-height:36px;padding:5px 12px;font-size:12px" data-reconcile="${esc(item.id)}">
-          ${item.status === "pending" ? "Reconcile →" : "View Invoice"}
+        <button type="button" class="button ${item.status === "pending" ? "primary" : "secondary"}" style="min-height:36px;padding:5px 12px;font-size:12px" data-reconcile="${esc(item.id)}" ${item.status === "finalized" ? "disabled" : ""}>
+          ${item.status === "pending" ? "Reconcile →" : "Finalized"}
         </button>
       </div>
     </div>
@@ -995,7 +995,7 @@ function selectionPage() {
         <select id="status-filter" style="width:auto;min-width:140px">
           <option value="all" ${state.statusFilter === "all" ? "selected" : ""}>All Statuses</option>
           <option value="pending" ${state.statusFilter === "pending" ? "selected" : ""}>Pending Only</option>
-          <option value="reconciled" ${state.statusFilter === "reconciled" ? "selected" : ""}>Reconciled Only</option>
+          <option value="finalized" ${state.statusFilter === "finalized" ? "selected" : ""}>Finalized Only</option>
         </select>
       </div>
 
