@@ -440,8 +440,11 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
       }
 
       const existingInvoice = await repos.purchaseInvoices.findLatestByItemId(item.id);
+      if (item.status === "finalized" || existingInvoice?.status === "reconciled") {
+        throw new ConflictError("This intake has been finalized and cannot be reconciled or edited again. Record a separate stock adjustment with a reason if a correction is needed.");
+      }
       if (!isUpdate && existingInvoice) {
-        throw new ConflictError("An invoice already exists for this item. Use PUT to update reconciliation.");
+        throw new ConflictError("An invoice already exists for this item. Use PUT only while reconciliation is still pending.");
       }
       if (isUpdate && !existingInvoice) {
         throw new NotFoundError("No existing invoice found for this item. Use POST to create one.");
@@ -607,6 +610,7 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
 
       await repos.purchaseInvoices.replacePayments(invoiceId, payload.payments, user.id);
 
+      const finalItemStatus = payload.status === "reconciled" ? "finalized" : "pending";
       const qtyDelta = round2(verifiedQty - Number(item.quantity));
       if (Math.abs(qtyDelta) > 0.0001) {
         await stockMovementService.recordMovement({
@@ -617,12 +621,12 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
           referenceType: "PURCHASE_INVOICE",
           referenceId: invoiceId,
           createdBy: user.id,
-          nextStatus: payload.status
+          nextStatus: finalItemStatus
         });
       } else {
         await repos.inventory.setQuantityAndStatus(item.id, {
           quantity: verifiedQty,
-          status: payload.status,
+          status: finalItemStatus,
           expectedQuantity: round2(item.quantity),
           expectedVersion: item.version
         });
@@ -632,7 +636,8 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
         itemId: item.id,
         invoiceId,
         supplierId: supplier.id,
-        status: payload.status,
+        status: finalItemStatus,
+        invoiceStatus,
         subtotal,
         discount,
         taxAmount,
