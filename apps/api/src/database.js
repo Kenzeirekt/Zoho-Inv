@@ -990,6 +990,51 @@ export const MIGRATIONS = [
       `);
     }
   }
+,
+
+  {
+    version: 6,
+    name: "006_finalized_inventory_intake",
+    requiresForeignKeysOff: true,
+    up: (targetDb) => {
+      const columns = targetDb.prepare("PRAGMA table_info(inventory_items)").all().map((column) => column.name);
+      const hasVersion = columns.includes("version");
+      targetDb.exec(`
+        CREATE TABLE inventory_items_v6 (
+          id TEXT PRIMARY KEY,
+          description TEXT NOT NULL,
+          category TEXT NOT NULL REFERENCES categories(name) ON UPDATE CASCADE,
+          subcategory TEXT NOT NULL,
+          quantity REAL NOT NULL CHECK (quantity >= 0),
+          unit TEXT NOT NULL,
+          location TEXT NOT NULL,
+          pack_dimension TEXT,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'reconciled', 'finalized')),
+          image TEXT,
+          notes TEXT,
+          entered_at TEXT NOT NULL,
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          version INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO inventory_items_v6 (
+          id, description, category, subcategory, quantity, unit, location, pack_dimension,
+          status, image, notes, entered_at, created_by, created_at, updated_at, version
+        )
+        SELECT id, description, category, subcategory, quantity, unit, location, pack_dimension,
+          CASE WHEN status = 'reconciled' THEN 'finalized' ELSE status END,
+          image, notes, entered_at, created_by, created_at,
+          COALESCE(updated_at, created_at), ${hasVersion ? "version" : "1"}
+        FROM inventory_items;
+        DROP TABLE inventory_items;
+        ALTER TABLE inventory_items_v6 RENAME TO inventory_items;
+        CREATE INDEX IF NOT EXISTS idx_inventory_items_status_cat_created
+          ON inventory_items (status, category, created_at DESC);
+      `);
+    }
+  }
+
 ];
 
 export function runMigrationsOn(targetDb, options = {}) {
