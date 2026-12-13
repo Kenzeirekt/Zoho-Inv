@@ -234,7 +234,8 @@ const isSafeImageValue = (value) => {
   return (
     /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(value) ||
     /^https:\/\//i.test(value) ||
-    /^stratus:\/\//i.test(value)
+    /^stratus:\/\//i.test(value) ||
+    /^supabase-storage:\/\//i.test(value)
   );
 };
 
@@ -440,7 +441,7 @@ app.get("/api/mobile-status", (_req, res) => {
     webDir: "../apps/web/dist",
     webDistReady: existsSync(webDistPath),
     aiConfigured: Boolean((process.env.GEMINI_API_KEY || "").trim()),
-    databaseEngine: activeAdapter === "sqlite" ? "SQLite" : "CatalystDataStore",
+    databaseEngine: ["postgres", "postgresql", "supabase"].includes(activeAdapter) ? "PostgreSQL" : activeAdapter === "sqlite" ? "SQLite" : "CatalystDataStore",
     mediaStorageAdapter: mediaStorage.adapter,
     authMode: "BearerSession",
     status: "healthy",
@@ -1603,6 +1604,27 @@ app.use(async (error, req, res, _next) => {
   res.status(500).json({ error: "Internal server error" });
 });
 
-app.listen(port, host, () => {
+const httpServer = app.listen(port, host, () => {
   console.log(`Stockwise listening on http://${host}:${port}`);
 });
+
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}; closing Stockwise server`);
+  httpServer.close(async () => {
+    try {
+      const { shutdownRepositories } = await import("./repositories/index.js");
+      await shutdownRepositories();
+      process.exit(0);
+    } catch (error) {
+      console.error("Error while closing database connections:", error);
+      process.exit(1);
+    }
+  });
+  setTimeout(() => process.exit(1), 10000).unref();
+}
+
+process.once("SIGTERM", () => shutdown("SIGTERM"));
+process.once("SIGINT", () => shutdown("SIGINT"));
