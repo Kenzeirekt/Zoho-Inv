@@ -288,15 +288,12 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
       const existingLines = await repos.purchaseInvoices.listLinesByInvoiceId(invoiceId);
       await assertUserCanAccessInvoiceLines(user, existingLines);
 
-      // A finalized intake is immutable through every invoice-editing route,
-      // not only the item-specific reconciliation endpoint.
-      for (const line of existingLines) {
-        const item = await repos.inventory.findById(line.inventoryItemId);
-        if (item?.status === "finalized") {
-          throw new ConflictError(
-            "This invoice contains a finalized intake and cannot be edited. Record a separate stock adjustment with a reason if a correction is needed."
-          );
-        }
+      // Reconciled invoices represent finalized intake records and must remain
+      // immutable through this generic invoice-editing route as well.
+      if (existing.status === "reconciled") {
+        throw new ConflictError(
+          "This invoice has been reconciled and cannot be edited. Record a separate stock adjustment with a reason if a correction is needed."
+        );
       }
 
       const supplier =
