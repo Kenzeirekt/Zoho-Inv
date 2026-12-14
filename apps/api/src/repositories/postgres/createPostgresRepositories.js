@@ -868,7 +868,7 @@ export function createPostgresRepositories(pool) {
   };
 
   return {
-    transactionManager, health, users, categories, suppliers, inventory,
+    transactionManager, health, users, categories, suppliers, inventory, packageTypes,
     stockMovements, purchaseInvoices, idempotency, operationJournal, auditLogs
   };
 }
