@@ -284,6 +284,7 @@ const invoiceIntakeCreateSchema = z.object({
 });
 
 const invoiceIntakeReconcileSchema = z.object({
+  supplierName: z.string().trim().max(160).optional().nullable(),
   invoiceNumber: z.string().trim().min(1).max(80),
   invoiceDate: z.string().date(),
   purchaseMethod: z.string().trim().min(1).max(40),
@@ -400,6 +401,7 @@ const invoiceLineSchema = z.object({
 const createInvoiceSchema = z.object({
   invoiceNumber: z.string().trim().min(1).max(80),
   invoiceDate: z.string().date(),
+  reconciliationDate: z.string().date().optional(),
   supplierId: z.string().trim().min(1).max(80).optional(),
   supplier: z.string().trim().min(1).max(160).optional(),
   purchaseMethod: z.string().trim().min(1).max(40),
@@ -438,6 +440,7 @@ const updateInvoiceSchema = z.object({
 const reconciliationSchema = z.object({
   invoiceNumber: z.string().trim().min(1).max(80),
   invoiceDate: z.string().date(),
+  reconciliationDate: z.string().date().optional(),
   supplierId: z.string().trim().min(1).max(80).optional(),
   supplier: z.string().trim().min(1).max(160),
   purchaseMethod: z.string().trim().min(1).max(40),
