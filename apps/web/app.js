@@ -940,13 +940,6 @@ function intakePage() {
           </div>
 
           <div class="field">
-            <label>Warehouse Location *</label>
-            <select name="location" id="intake-location">
-              ${["Main Warehouse", "Store Room A", "Store Room B", "Cold Storage"].map((loc) => `<option value="${loc}" ${draft.location === loc ? "selected" : ""}>${loc}</option>`).join("")}
-            </select>
-          </div>
-
-          <div class="field">
             <label>Number of Units *</label>
             <input name="numberOfUnits" id="intake-number-units" type="number" min="1" step="1" value="${esc(draft.numberOfUnits || 1)}" required>
           </div>
@@ -957,6 +950,13 @@ function intakePage() {
               ${state.packageTypes.map((p) => `<option value="${p.id}" ${String(draft.packageTypeId) === String(p.id) ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
             </select>
           </div>
+          <div class="field">
+            <label>Warehouse Location *</label>
+            <select name="location" id="intake-location">
+              ${["Main Warehouse", "Store Room A", "Store Room B", "Cold Storage"].map((loc) => `<option value="${loc}" ${draft.location === loc ? "selected" : ""}>${loc}</option>`).join("")}
+            </select>
+          </div>
+
 
           <div class="field full">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
