@@ -61,6 +61,7 @@ async function startServer(extraEnv = {}, targetPort = testPort, targetBaseUrl =
       ...process.env,
       PORT: String(targetPort),
       DB_PATH: testDbPath,
+      SEED_SAMPLE_DATA: "true",
       GEMINI_API_KEY: "",
       DEFAULT_MANAGER_PASSWORD: "",
       DEFAULT_USER_PASSWORD: "",
@@ -148,7 +149,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     const migrations = db.prepare("SELECT version FROM schema_migrations ORDER BY version").all();
     assert.deepEqual(
       migrations.map((m) => m.version),
-      [1, 2, 3, 4, 5]
+      [1, 2, 3, 4, 5, 6, 7]
     );
     const tables = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -443,6 +444,83 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     assert.equal(me.json.user.assignedCategory, "Food & Beverage");
   });
 
+  test("CORS accepts the Stockwise branch alias and unique Vercel deployment URLs", async () => {
+    const origins = [
+      "https://stockwise-j8bkvs70y-eemon-mukherjees-projects.vercel.app",
+      "https://stockwise-git-deploy-readiness-eemon-mukherjees-projects.vercel.app"
+    ];
+    for (const origin of origins) {
+      const preflight = await apiReq("/health", {
+        method: "OPTIONS",
+        headers: {
+          Origin: origin,
+          "Access-Control-Request-Method": "GET",
+          "Access-Control-Request-Headers": "authorization"
+        }
+      });
+      assert.equal(preflight.status, 204);
+      assert.equal(preflight.headers.get("access-control-allow-origin"), origin);
+    }
+  });
+
+  test("Admin-only category and subcategory CRUD preserves references and audits changes", async () => {
+    const adminAuth = { Authorization: `Bearer ${adminToken}` };
+    const managerAuth = { Authorization: `Bearer ${managerToken}` };
+
+    const forbidden = await apiReq("/api/categories", {
+      method: "POST", headers: managerAuth,
+      body: JSON.stringify({ name: "Manager Must Not Create" })
+    });
+    assert.equal(forbidden.status, 403);
+
+    const created = await apiReq("/api/categories", {
+      method: "POST", headers: adminAuth,
+      body: JSON.stringify({ name: "Temporary Catalog", description: "CRUD integration test" })
+    });
+    assert.equal(created.status, 201);
+    const categoryId = created.json.id;
+
+    const listed = await apiReq("/api/categories", { headers: adminAuth });
+    assert.ok(listed.json.some((category) => String(category.id) === String(categoryId)));
+
+    const subcategory = await apiReq("/api/subcategories", {
+      method: "POST", headers: adminAuth,
+      body: JSON.stringify({ category: "Temporary Catalog", subcategory: "Temporary Subcategory" })
+    });
+    assert.equal(subcategory.status, 201);
+
+    const afterSubcategoryCreate = await apiReq("/api/categories", { headers: adminAuth });
+    const createdSubcategory = afterSubcategoryCreate.json
+      .find((category) => String(category.id) === String(categoryId))
+      .subcategories[0];
+
+    const renamedSubcategory = await apiReq(`/api/subcategories/${createdSubcategory.id}`, {
+      method: "PATCH", headers: adminAuth,
+      body: JSON.stringify({ name: "Renamed Temporary Subcategory" })
+    });
+    assert.equal(renamedSubcategory.status, 200);
+    assert.equal(renamedSubcategory.json.name, "Renamed Temporary Subcategory");
+
+    const renamedCategory = await apiReq(`/api/categories/${categoryId}`, {
+      method: "PATCH", headers: adminAuth,
+      body: JSON.stringify({ name: "Temporary Catalog Renamed" })
+    });
+    assert.equal(renamedCategory.status, 200);
+    assert.equal(renamedCategory.json.name, "Temporary Catalog Renamed");
+    const renamedCategoryId = renamedCategory.json.id;
+
+    const deletedSubcategory = await apiReq(`/api/subcategories/${createdSubcategory.id}`, {
+      method: "DELETE", headers: adminAuth
+    });
+    assert.equal(deletedSubcategory.status, 200);
+
+    const deletedCategory = await apiReq(`/api/categories/${renamedCategoryId}`, {
+      method: "DELETE", headers: adminAuth
+    });
+    assert.equal(deletedCategory.status, 200);
+    assert.equal(deletedCategory.json.deleted, true);
+  });
+
   test("RBAC enforces manager-only routes and category scoping", async () => {
     const catAuth = { Authorization: `Bearer ${categoryUserToken}` };
     const mgrAuth = { Authorization: `Bearer ${managerToken}` };
@@ -695,6 +773,45 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     assert.equal(putComplete.json.totalAmount, 1000);
     assert.equal(putComplete.json.outstandingBalance, 0);
 
+    // Once reconciled, neither item-specific reconciliation method nor the
+    // generic invoice update route may rewrite the original intake.
+    const finalizedDetail = await apiReq(`/api/items/${createdFoodItemId}`, { headers: catAuth });
+    assert.equal(finalizedDetail.status, 200);
+    assert.equal(finalizedDetail.json.item.status, "reconciled");
+    const blockedMetadataEdit = await apiReq(`/api/items/${createdFoodItemId}`, {
+      method: "PATCH",
+      headers: mgrAuth,
+      body: JSON.stringify({ description: "Attempted finalized intake edit" })
+    });
+    assert.equal(blockedMetadataEdit.status, 409);
+    const finalizedInvoice = finalizedDetail.json.invoices.find((invoice) => invoice.status === "reconciled");
+    assert.ok(finalizedInvoice, "Expected reconciled invoice for finalized intake");
+
+    for (const method of ["POST", "PUT"]) {
+      const blockedReconciliation = await apiReq(`/api/items/${createdFoodItemId}/reconciliation`, {
+        method,
+        headers: catAuth,
+        body: JSON.stringify({
+          invoiceNumber: testInvoiceNumber,
+          invoiceDate: "2026-12-12",
+          supplier: "Sharma Traders",
+          purchaseMethod: "Direct Supplier",
+          unitPrice: 100,
+          verifiedQuantity: 10,
+          status: "pending",
+          payments: []
+        })
+      });
+      assert.equal(blockedReconciliation.status, 409);
+    }
+
+    const blockedInvoiceEdit = await apiReq(`/api/invoices/${finalizedInvoice.id}`, {
+      method: "PUT",
+      headers: mgrAuth,
+      body: JSON.stringify({ notes: "Attempted post-finalization edit" })
+    });
+    assert.equal(blockedInvoiceEdit.status, 409);
+
     const badAdj = await apiReq(`/api/items/${createdFoodItemId}/adjustments`, {
       method: "POST",
       headers: catAuth,
@@ -852,9 +969,12 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
       headers: catAuth,
       body: JSON.stringify({ description: "Basmati Rice Renamed v2", unit: "sack" })
     });
-    assert.equal(renameItem.status, 200);
-    assert.equal(renameItem.json.description, "Basmati Rice Renamed v2");
-    assert.equal(renameItem.json.unit, "sack");
+    assert.equal(renameItem.status, 409);
+    assert.match(renameItem.json.error || renameItem.json.message || "", /finalized/i);
+    const itemAfterBlockedRename = await apiReq(`/api/items/${createdFoodItemId}`, { headers: catAuth });
+    assert.equal(itemAfterBlockedRename.status, 200);
+    assert.equal(itemAfterBlockedRename.json.item.description, "বাসমতী চাল (Suite Test)");
+    assert.equal(itemAfterBlockedRename.json.item.unit, "kg");
 
     const invAfterRename = await apiReq(`/api/invoices/${multiLineInvoiceId}`, { headers: catAuth });
     assert.equal(invAfterRename.status, 200);
@@ -2062,7 +2182,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
       `)
       .run();
 
-    runMigrationsOn(wrapper, { filePath: v4DbPath });
+    runMigrationsOn(wrapper, { maxVersion: 5, filePath: v4DbPath });
     assert.ok(existsSync(`${v4DbPath}.pre-v5.bak`), "Expected .pre-v5.bak safety backup file");
     assert.equal(wrapper.prepare("SELECT role FROM users WHERE id = 'usr_manager'").get().role, "admin");
     assert.deepEqual(

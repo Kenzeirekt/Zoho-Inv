@@ -148,7 +148,8 @@ export const MIGRATIONS = [
           entered_at TEXT NOT NULL,
           created_by TEXT NOT NULL,
           created_at TEXT NOT NULL DEFAULT (datetime('now')),
-          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          reconciled_at TEXT
         );
 
         CREATE TABLE IF NOT EXISTS stock_movements (
@@ -990,6 +991,103 @@ export const MIGRATIONS = [
       `);
     }
   }
+,
+
+  {
+    version: 6,
+    name: "006_finalized_inventory_intake",
+    requiresForeignKeysOff: true,
+    up: (targetDb) => {
+      const columns = targetDb.prepare("PRAGMA table_info(inventory_items)").all().map((column) => column.name);
+      const hasVersion = columns.includes("version");
+      targetDb.exec(`
+        CREATE TABLE inventory_items_v6 (
+          id TEXT PRIMARY KEY,
+          description TEXT NOT NULL,
+          category TEXT NOT NULL REFERENCES categories(name) ON UPDATE CASCADE,
+          subcategory TEXT NOT NULL,
+          quantity REAL NOT NULL CHECK (quantity >= 0),
+          unit TEXT NOT NULL,
+          location TEXT NOT NULL,
+          pack_dimension TEXT,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'reconciled', 'finalized')),
+          image TEXT,
+          notes TEXT,
+          entered_at TEXT NOT NULL,
+          created_by TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          version INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO inventory_items_v6 (
+          id, description, category, subcategory, quantity, unit, location, pack_dimension,
+          status, image, notes, entered_at, created_by, created_at, updated_at, version
+        )
+        SELECT id, description, category, subcategory, quantity, unit, location, pack_dimension,
+          CASE WHEN status = 'reconciled' THEN 'finalized' ELSE status END,
+          image, notes, entered_at, created_by, created_at,
+          COALESCE(updated_at, created_at), ${hasVersion ? "version" : "1"}
+        FROM inventory_items;
+        DROP TABLE inventory_items;
+        ALTER TABLE inventory_items_v6 RENAME TO inventory_items;
+        CREATE INDEX IF NOT EXISTS idx_inventory_items_status_cat_created
+          ON inventory_items (status, category, created_at DESC);
+      `);
+    }
+  }
+,
+  {
+    version: 7,
+    name: "007_intake_package_types",
+    requiresForeignKeysOff: false,
+    up: (targetDb) => {
+      const columns = targetDb.prepare("PRAGMA table_info(inventory_items)").all().map((column) => column.name);
+      targetDb.exec("CREATE TABLE IF NOT EXISTS package_types (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE, is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), created_by TEXT);");
+      if (!columns.includes("number_of_units")) targetDb.exec("ALTER TABLE inventory_items ADD COLUMN number_of_units INTEGER NOT NULL DEFAULT 1 CHECK (number_of_units > 0);");
+      if (!columns.includes("package_type_id")) targetDb.exec("ALTER TABLE inventory_items ADD COLUMN package_type_id INTEGER REFERENCES package_types(id) ON DELETE RESTRICT;");
+      if (!columns.includes("package_type_name_snapshot")) targetDb.exec("ALTER TABLE inventory_items ADD COLUMN package_type_name_snapshot TEXT;");
+      const names = ["sealed plastic", "tin/bulk tin", "bosta/jute bag", "loose", "bottle/jug", "packaged box", "plastic box", "bucket", "plastic container"];
+      const insert = targetDb.prepare("INSERT OR IGNORE INTO package_types (name) VALUES (?)");
+      for (const name of names) insert.run(name);
+      // Existing rows keep legacy pack_dimension values; no package type is inferred.
+    }
+  }
+  ,{
+    version: 11,
+    name: "011_inventory_finalization_and_invoice_intake_queue",
+    requiresForeignKeysOff: false,
+    up: (targetDb) => {
+      const inventoryCols = targetDb.prepare("PRAGMA table_info(inventory_items)").all().map((c) => c.name);
+      if (!inventoryCols.includes("reconciled_at")) targetDb.exec("ALTER TABLE inventory_items ADD COLUMN reconciled_at TEXT;");
+      targetDb.exec(`
+        CREATE TABLE IF NOT EXISTS invoice_intakes (
+          id TEXT PRIMARY KEY,
+          intake_date TEXT NOT NULL,
+          supplier_name TEXT,
+          bill_image_path TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','reconciled')),
+          reconciliation_date TEXT,
+          invoice_number TEXT,
+          invoice_date TEXT,
+          purchase_method TEXT,
+          subtotal REAL NOT NULL DEFAULT 0 CHECK (subtotal >= 0),
+          discount REAL NOT NULL DEFAULT 0 CHECK (discount >= 0),
+          tax_amount REAL NOT NULL DEFAULT 0 CHECK (tax_amount >= 0),
+          other_charges REAL NOT NULL DEFAULT 0 CHECK (other_charges >= 0),
+          total_amount REAL NOT NULL DEFAULT 0 CHECK (total_amount >= 0),
+          payments_json TEXT NOT NULL DEFAULT '[]',
+          notes TEXT,
+          created_by TEXT NOT NULL REFERENCES users(id),
+          reconciled_by TEXT REFERENCES users(id),
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_invoice_intakes_status_date
+          ON invoice_intakes(status, intake_date DESC, created_at DESC);
+      `);
+    }
+  }
+
 ];
 
 export function runMigrationsOn(targetDb, options = {}) {
@@ -1075,7 +1173,7 @@ export function rollbackLastMigration(targetDb, targetVersion = 3) {
   return true;
 }
 
-export function seedInitialDataOn(targetDb) {
+export function seedInitialDataOn(targetDb, { includeSampleItems = true } = {}) {
   targetDb.transaction(() => {
     const categoryCount = targetDb.prepare("SELECT COUNT(*) AS count FROM categories").get()?.count || 0;
     if (categoryCount === 0) {
@@ -1122,7 +1220,7 @@ export function seedInitialDataOn(targetDb) {
     }
 
     const itemCount = targetDb.prepare("SELECT COUNT(*) AS count FROM inventory_items").get()?.count || 0;
-    if (itemCount === 0) {
+    if (itemCount === 0 && includeSampleItems) {
       const insertItem = targetDb.prepare(`
         INSERT INTO inventory_items (id, description, category, subcategory, quantity, unit, location, pack_dimension, status, image, notes, entered_at, created_by, created_at)
         VALUES (@id, @description, @category, @subcategory, @quantity, @unit, @location, @pack_dimension, @status, @image, @notes, @entered_at, @created_by, @created_at)
@@ -1179,7 +1277,7 @@ export function getSqliteDb() {
 
   const wrapper = createDbWrapper(rawDb);
   runMigrationsOn(wrapper, { filePath: dbPath });
-  seedInitialDataOn(wrapper);
+  seedInitialDataOn(wrapper, { includeSampleItems: process.env.SEED_SAMPLE_DATA === "true" });
   cachedSqliteDb = wrapper;
   return cachedSqliteDb;
 }

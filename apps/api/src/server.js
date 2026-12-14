@@ -121,6 +121,10 @@ const configuredCorsOrigins = (process.env.CORS_ORIGINS || "")
 function isOriginAllowed(origin) {
   if (!origin) return true;
   if (configuredCorsOrigins.includes(origin)) return true;
+  // Allow the Stockwise Vercel project aliases and per-commit deployment URLs.
+  // Keep this scoped to the Stockwise project instead of allowing all *.vercel.app origins.
+  if (/^https:\/\/stockwise(?:-[a-z0-9-]+)?-eemon-mukherjees-projects\.vercel\.app$/i.test(origin)) return true;
+  if (/^https:\/\/stockwise-ebon\.vercel\.app$/i.test(origin)) return true;
   if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return true;
   if (/^capacitor:\/\/localhost$/i.test(origin)) return true;
   if (/^https:\/\/[a-z0-9.-]+\.run\.app$/i.test(origin)) return true;
@@ -222,6 +226,19 @@ const updateUserSchema = z
     message: "Provide at least one field to update"
   });
 
+const categorySchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  description: z.string().trim().max(500).optional().nullable()
+});
+const categoryUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  description: z.string().trim().max(500).optional().nullable()
+}).refine((value) => Object.keys(value).length > 0, {
+  message: "Provide at least one field to update"
+});
+const subcategoryUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(100)
+});
 const subcategorySchema = z.object({
   category: z.string().trim().min(1).max(80),
   subcategory: z.string().trim().min(1).max(100)
@@ -234,7 +251,8 @@ const isSafeImageValue = (value) => {
   return (
     /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(value) ||
     /^https:\/\//i.test(value) ||
-    /^stratus:\/\//i.test(value)
+    /^stratus:\/\//i.test(value) ||
+    /^supabase-storage:\/\//i.test(value)
   );
 };
 
@@ -247,12 +265,22 @@ const itemSchema = z.object({
   location: z.string().trim().min(1).max(100),
   packDimension: z.string().trim().max(120).optional().nullable(),
   pack: z.string().trim().max(120).optional().nullable(),
+  numberOfUnits: z.number().int().positive().default(1),
+  packageTypeId: z.number().int().positive().optional(),
   enteredAt: z.string().date(),
   createdBy: z.string().trim().min(1).max(100).optional(),
   image: z.string().optional().nullable().refine(isSafeImageValue, {
     message: "Image must be a valid base64 image data URL (max 5MB), Stratus key, or HTTPS URL"
   }),
   notes: z.string().trim().max(1000).optional().nullable()
+});
+
+const invoiceIntakeCreateSchema = z.object({
+  intakeDate: z.string().date(),
+  supplierName: z.string().trim().max(160).optional().nullable(),
+  billImage: z.string().min(1).refine(isSafeImageValue, {
+    message: "Bill image must be a valid image data URL or supported storage URL"
+  })
 });
 
 const itemMetadataUpdateSchema = z.object({
@@ -337,6 +365,24 @@ const paymentEntrySchema = z.object({
   transactionReference: z.string().trim().max(120).optional().nullable()
 });
 
+const invoiceIntakeReconcileSchema = z.object({
+  supplierName: z.string().trim().max(160).optional().nullable(),
+  invoiceNumber: z.string().trim().min(1).max(80),
+  invoiceDate: z.string().date(),
+  purchaseMethod: z.string().trim().min(1).max(40),
+  subtotal: z.number().finite().nonnegative(),
+  discount: z.number().finite().nonnegative().default(0),
+  taxAmount: z.number().finite().nonnegative().default(0),
+  otherCharges: z.number().finite().nonnegative().default(0),
+  totalAmount: z.number().finite().nonnegative(),
+  payments: z.array(paymentEntrySchema).max(50).default([]),
+  notes: z.string().trim().max(1000).optional().nullable()
+}).refine((v) => Math.abs(v.totalAmount - (v.subtotal - v.discount + v.taxAmount + v.otherCharges)) <= 0.01, {
+  message: "Total amount does not match subtotal, discount, tax and other charges"
+}).refine((v) => v.payments.reduce((sum,p)=>sum+Number(p.amount||0),0) <= v.totalAmount + 0.01, {
+  message: "Payments cannot exceed the total invoice amount"
+});
+
 const invoiceLineSchema = z.object({
   id: z.string().trim().min(1).max(80).optional(),
   inventoryItemId: z.string().trim().min(1).max(80),
@@ -355,6 +401,7 @@ const invoiceLineSchema = z.object({
 const createInvoiceSchema = z.object({
   invoiceNumber: z.string().trim().min(1).max(80),
   invoiceDate: z.string().date(),
+  reconciliationDate: z.string().date().optional(),
   supplierId: z.string().trim().min(1).max(80).optional(),
   supplier: z.string().trim().min(1).max(160).optional(),
   purchaseMethod: z.string().trim().min(1).max(40),
@@ -367,6 +414,7 @@ const createInvoiceSchema = z.object({
   notes: z.string().trim().max(1000).optional().nullable(),
   receiveIntoStock: z.boolean().optional(),
   lines: z.array(invoiceLineSchema).min(1).max(200),
+  finalizeItems: z.boolean().optional(),
   payments: z.array(paymentEntrySchema).max(50).default([])
 }).refine((val) => Boolean(val.supplierId || val.supplier), {
   message: "Either supplierId or supplier name is required"
@@ -392,6 +440,7 @@ const updateInvoiceSchema = z.object({
 const reconciliationSchema = z.object({
   invoiceNumber: z.string().trim().min(1).max(80),
   invoiceDate: z.string().date(),
+  reconciliationDate: z.string().date().optional(),
   supplierId: z.string().trim().min(1).max(80).optional(),
   supplier: z.string().trim().min(1).max(160),
   purchaseMethod: z.string().trim().min(1).max(40),
@@ -440,7 +489,7 @@ app.get("/api/mobile-status", (_req, res) => {
     webDir: "../apps/web/dist",
     webDistReady: existsSync(webDistPath),
     aiConfigured: Boolean((process.env.GEMINI_API_KEY || "").trim()),
-    databaseEngine: activeAdapter === "sqlite" ? "SQLite" : "CatalystDataStore",
+    databaseEngine: ["postgres", "postgresql", "supabase"].includes(activeAdapter) ? "PostgreSQL" : activeAdapter === "sqlite" ? "SQLite" : "CatalystDataStore",
     mediaStorageAdapter: mediaStorage.adapter,
     authMode: "BearerSession",
     status: "healthy",
@@ -764,7 +813,113 @@ app.patch("/api/users/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, r
   }
 });
 
-// Manager & Admin Subcategories API
+// Category master data and admin-only CRUD
+app.get("/api/categories", requireAuth, async (_req, res, next) => {
+  try {
+    res.json(await repositories.categories.listCategories());
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post("/api/categories", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const parsed = categorySchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "Invalid category payload", details: parsed.error.flatten() });
+    const clientIp = getClientIp(req);
+    const created = await repositories.transactionManager.runInTransaction(async () => {
+      const saved = await repositories.categories.createCategory(parsed.data);
+      await auditService.recordStrict({
+        user: req.user, operationType: "CATEGORY_CREATE", entityType: "category",
+        entityId: String(saved.id), category: saved.name, newValue: saved, ipAddress: clientIp
+      });
+      return saved;
+    });
+    res.status(201).json(created);
+  } catch (err) { next(err); }
+});
+
+app.patch("/api/categories/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const parsed = categoryUpdateSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "Invalid category update payload", details: parsed.error.flatten() });
+    const clientIp = getClientIp(req);
+    const updated = await repositories.transactionManager.runInTransaction(async () => {
+      const previous = (await repositories.categories.listCategories()).find((row) => String(row.id) === String(req.params.id));
+      if (!previous) throw new NotFoundError("Category not found");
+      const saved = await repositories.categories.updateCategory(req.params.id, parsed.data);
+      await auditService.recordStrict({
+        user: req.user, operationType: "CATEGORY_UPDATE", entityType: "category",
+        entityId: String(saved.id), category: saved.name, previousValue: previous,
+        newValue: saved, ipAddress: clientIp
+      });
+      return saved;
+    });
+    res.json(updated);
+  } catch (err) { next(err); }
+});
+
+app.delete("/api/categories/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const clientIp = getClientIp(req);
+    const deleted = await repositories.transactionManager.runInTransaction(async () => {
+      const previous = (await repositories.categories.listCategories()).find((row) => String(row.id) === String(req.params.id));
+      if (!previous) throw new NotFoundError("Category not found");
+      const saved = await repositories.categories.deleteCategory(req.params.id);
+      await auditService.recordStrict({
+        user: req.user, operationType: "CATEGORY_DELETE", entityType: "category",
+        entityId: String(req.params.id), category: previous.name, previousValue: previous,
+        ipAddress: clientIp
+      });
+      return saved;
+    });
+    res.json({ deleted: true, category: deleted });
+  } catch (err) { next(err); }
+});
+
+app.patch("/api/subcategories/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const parsed = subcategoryUpdateSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "Invalid subcategory update payload", details: parsed.error.flatten() });
+    const clientIp = getClientIp(req);
+    const updated = await repositories.transactionManager.runInTransaction(async () => {
+      const previous = (await repositories.categories.listCategories())
+        .flatMap((category) => category.subcategories.map((subcategory) => ({ ...subcategory, category: category.name })))
+        .find((row) => String(row.id) === String(req.params.id));
+      if (!previous) throw new NotFoundError("Subcategory not found");
+      const saved = await repositories.categories.updateSubcategory(req.params.id, parsed.data);
+      await auditService.recordStrict({
+        user: req.user, operationType: "SUBCATEGORY_UPDATE", entityType: "subcategory",
+        entityId: String(saved.id), category: saved.category, previousValue: previous,
+        newValue: saved, ipAddress: clientIp
+      });
+      return saved;
+    });
+    res.json(updated);
+  } catch (err) { next(err); }
+});
+
+app.delete("/api/subcategories/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const clientIp = getClientIp(req);
+    const deleted = await repositories.transactionManager.runInTransaction(async () => {
+      const previous = (await repositories.categories.listCategories())
+        .flatMap((category) => category.subcategories.map((subcategory) => ({ ...subcategory, category: category.name })))
+        .find((row) => String(row.id) === String(req.params.id));
+      if (!previous) throw new NotFoundError("Subcategory not found");
+      const saved = await repositories.categories.deleteSubcategory(req.params.id);
+      await auditService.recordStrict({
+        user: req.user, operationType: "SUBCATEGORY_DELETE", entityType: "subcategory",
+        entityId: String(req.params.id), category: previous.category,
+        previousValue: previous, ipAddress: clientIp
+      });
+      return saved;
+    });
+    res.json({ deleted: true, subcategory: deleted });
+  } catch (err) { next(err); }
+});
+
+// Admin-only subcategory creation. Listing remains available to authenticated roles.
 app.get("/api/subcategories", requireAuth, async (_req, res, next) => {
   try {
     res.json(await repositories.categories.listSubcategoriesMap());
@@ -788,7 +943,7 @@ app.post("/api/subcategories", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAG
         user: req.user,
         operationType: "SUBCATEGORY_CREATE",
         entityType: "subcategory",
-        entityId: `${saved.category}:${saved.subcategory}`,
+        entityId: `${saved.category}:${saved.added}`,
         category: saved.category,
         newValue: saved,
         ipAddress: clientIp
@@ -799,6 +954,48 @@ app.post("/api/subcategories", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAG
   } catch (err) {
     next(err);
   }
+});
+
+// Package Type Master Data
+app.get("/api/package-types", requireAuth, async (req, res, next) => {
+  try { res.json(await repositories.packageTypes.list({ activeOnly: req.query.activeOnly !== "false" })); }
+  catch (err) { next(err); }
+});
+app.post("/api/package-types", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const name = String(req.body?.name || "").trim();
+    if (!name || name.length > 80) throw new ValidationError("Package type name must be between 1 and 80 characters");
+    const saved = await repositories.transactionManager.runInTransaction(async () => {
+      const row = await repositories.packageTypes.create({ name, createdBy: req.user.id });
+      await auditService.recordStrict({ user: req.user, operationType: "PACKAGE_TYPE_CREATE", entityType: "package_type", entityId: String(row.id), newValue: row, ipAddress: getClientIp(req) });
+      return row;
+    });
+    res.status(201).json(saved);
+  } catch (err) { next(err); }
+});
+app.patch("/api/package-types/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const name = String(req.body?.name || "").trim();
+    if (!name || name.length > 80) throw new ValidationError("Package type name must be between 1 and 80 characters");
+    const saved = await repositories.transactionManager.runInTransaction(async () => {
+      const row = await repositories.packageTypes.update(req.params.id, { name });
+      if (!row) throw new NotFoundError("Package type not found");
+      await auditService.recordStrict({ user: req.user, operationType: "PACKAGE_TYPE_UPDATE", entityType: "package_type", entityId: String(row.id), newValue: row, ipAddress: getClientIp(req) });
+      return row;
+    });
+    res.json(saved);
+  } catch (err) { next(err); }
+});
+app.delete("/api/package-types/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const saved = await repositories.transactionManager.runInTransaction(async () => {
+      const row = await repositories.packageTypes.deactivate(req.params.id);
+      if (!row) throw new NotFoundError("Package type not found");
+      await auditService.recordStrict({ user: req.user, operationType: "PACKAGE_TYPE_DEACTIVATE", entityType: "package_type", entityId: String(row.id), newValue: row, ipAddress: getClientIp(req) });
+      return row;
+    });
+    res.json(saved);
+  } catch (err) { next(err); }
 });
 
 // Suppliers API
@@ -874,6 +1071,70 @@ async function handleSupplierUpdate(req, res, next) {
 
 app.put("/api/suppliers/:id", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), handleSupplierUpdate);
 app.patch("/api/suppliers/:id", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), handleSupplierUpdate);
+
+// Standalone bill intake queue (separate from item-linked purchase invoices)
+app.get("/api/invoice-intakes", requireAuth, async (req,res,next)=>{
+  try {
+    const rows=await repositories.purchaseInvoices.listInvoiceIntakes({
+      status:req.query.status?String(req.query.status):null,
+      search:String(req.query.search||"")
+    });
+    const decorated=await Promise.all(rows.map(async row=>({
+      ...row,
+      billImageUrl:await mediaStorage.resolveItemImageUrl(row.billImagePath).catch(()=>null)
+    })));
+    res.json(decorated);
+  } catch(err){next(err);}
+});
+
+app.get("/api/invoice-intakes/:id", requireAuth, async (req,res,next)=>{
+  try {
+    const row=await repositories.purchaseInvoices.findInvoiceIntakeById(req.params.id);
+    if(!row)throw new NotFoundError("Invoice intake not found");
+    row.billImageUrl=await mediaStorage.resolveItemImageUrl(row.billImagePath).catch(()=>null);
+    res.json(row);
+  } catch(err){next(err);}
+});
+
+app.post("/api/invoice-intakes", requireAuth, async (req,res,next)=>{
+  try {
+    const parsed=invoiceIntakeCreateSchema.safeParse(req.body);
+    if(!parsed.success)return res.status(400).json({error:"Invalid invoice intake",details:parsed.error.flatten()});
+    await runIdempotent({
+      req,res,repositories,statusCode:201,
+      action:async()=>{
+        const id=`IINT-${randomUUID().slice(0,10).toUpperCase()}`;
+        const billImagePath=await mediaStorage.persistInvoiceImage(parsed.data.billImage,id);
+        const created=await repositories.purchaseInvoices.createInvoiceIntake({
+          id,intakeDate:parsed.data.intakeDate,supplierName:parsed.data.supplierName || null,
+          billImagePath,createdBy:req.user.id
+        });
+        await auditService.recordStrict({user:req.user,operationType:"INVOICE_INTAKE_CREATE",entityType:"invoice_intake",entityId:id,newValue:{...created,billImagePath:"[private storage object]"},ipAddress:getClientIp(req)});
+        created.billImageUrl=await mediaStorage.resolveItemImageUrl(created.billImagePath).catch(()=>null);
+        return created;
+      }
+    });
+  } catch(err){next(err);}
+});
+
+app.put("/api/invoice-intakes/:id/reconcile", requireAuth, requireRole(ROLES.ADMIN,ROLES.MANAGER), async (req,res,next)=>{
+  try {
+    const parsed=invoiceIntakeReconcileSchema.safeParse(req.body);
+    if(!parsed.success)return res.status(400).json({error:"Invalid invoice reconciliation",details:parsed.error.flatten()});
+    const d=parsed.data;
+    const totalPaid=round2(d.payments.reduce((sum,p)=>sum+Number(p.amount||0),0));
+    const totalAmount=round2(d.subtotal-d.discount+d.taxAmount+d.otherCharges);
+    if(totalPaid-totalAmount>0.01)throw new ValidationError("Payments cannot exceed invoice total");
+    const previous=await repositories.purchaseInvoices.findInvoiceIntakeById(req.params.id);
+    if(!previous)throw new NotFoundError("Invoice intake not found");
+    const result=await repositories.purchaseInvoices.reconcileInvoiceIntake(req.params.id,{
+      ...d,totalAmount,payments:d.payments
+    },req.user.id);
+    await auditService.recordStrict({user:req.user,operationType:"INVOICE_INTAKE_RECONCILE",entityType:"invoice_intake",entityId:req.params.id,previousValue:previous,newValue:result,ipAddress:getClientIp(req)});
+    result.billImageUrl=await mediaStorage.resolveItemImageUrl(result.billImagePath).catch(()=>null);
+    res.json(result);
+  } catch(err){next(err);}
+});
 
 // Multi-line Purchase Invoices & Payments API
 app.get("/api/invoices", requireAuth, async (req, res, next) => {
@@ -1479,7 +1740,7 @@ app.post("/api/movements/:id/reverse", requireAuth, async (req, res, next) => {
 });
 
 // Single-Item Reconciliation Compatibility Routes
-app.post("/api/items/:id/reconciliation", requireAuth, async (req, res, next) => {
+app.post("/api/items/:id/reconciliation", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), async (req, res, next) => {
   try {
     const parsed = reconciliationSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1551,8 +1812,8 @@ async function handleUpdateReconciliation(req, res, next) {
   }
 }
 
-app.put("/api/items/:id/reconciliation", requireAuth, handleUpdateReconciliation);
-app.patch("/api/items/:id/reconciliation", requireAuth, handleUpdateReconciliation);
+app.put("/api/items/:id/reconciliation", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), handleUpdateReconciliation);
+app.patch("/api/items/:id/reconciliation", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), handleUpdateReconciliation);
 
 // Serve static frontend assets
 const staticDir = existsSync(webDistPath) ? webDistPath : webSrcPath;
@@ -1603,6 +1864,27 @@ app.use(async (error, req, res, _next) => {
   res.status(500).json({ error: "Internal server error" });
 });
 
-app.listen(port, host, () => {
+const httpServer = app.listen(port, host, () => {
   console.log(`Stockwise listening on http://${host}:${port}`);
 });
+
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}; closing Stockwise server`);
+  httpServer.close(async () => {
+    try {
+      const { shutdownRepositories } = await import("./repositories/index.js");
+      await shutdownRepositories();
+      process.exit(0);
+    } catch (error) {
+      console.error("Error while closing database connections:", error);
+      process.exit(1);
+    }
+  });
+  setTimeout(() => process.exit(1), 10000).unref();
+}
+
+process.once("SIGTERM", () => shutdown("SIGTERM"));
+process.once("SIGINT", () => shutdown("SIGINT"));

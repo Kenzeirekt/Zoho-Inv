@@ -226,6 +226,15 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
       });
 
       const normalizedLines = await normalizeAndValidateLines(payload.lines, user);
+      if (payload.finalizeItems) {
+        if (!isBusinessWideRole(user)) throw new ForbiddenError("Only Managers and Admins can reconcile inventory");
+        const ids = normalizedLines.map(line => line.item.id);
+        if (new Set(ids).size !== ids.length) throw new ValidationError("An inventory entry may appear only once on an invoice");
+        for (const line of normalizedLines) {
+          if (line.item.status === "finalized" || line.item.status === "reconciled") throw new ConflictError(`Inventory item ${line.item.id} has already been reconciled`);
+          if (await repos.purchaseInvoices.findLatestByItemId(line.item.id)) throw new ConflictError(`Inventory item ${line.item.id} is already linked to an invoice`);
+        }
+      }
       const payments = payload.payments || [];
       const totals = computeHeaderTotalsAndStatus(payload, normalizedLines, payments);
 
@@ -249,8 +258,30 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
       const lines = await repos.purchaseInvoices.insertLines(invoiceId, normalizedLines);
       const savedPayments = await repos.purchaseInvoices.replacePayments(invoiceId, payments, user.id);
 
+      if (payload.finalizeItems) {
+        for (const line of normalizedLines) {
+          const verifiedQuantity = line.receivedQuantity ?? line.item.quantity;
+          const difference = round2(verifiedQuantity - Number(line.item.quantity));
+          if (Math.abs(difference) > 0.0001) {
+            await stockMovementService.recordMovement({
+              inventoryItemId: line.item.id,
+              movementType: difference > 0 ? MOVEMENT_TYPES.ADJUSTMENT_IN : MOVEMENT_TYPES.ADJUSTMENT_OUT,
+              quantity: Math.abs(difference),
+              sourceLocation: difference < 0 ? line.item.location : null,
+              destinationLocation: difference > 0 ? line.item.location : null,
+              reason: "Quantity discrepancy recorded during batch invoice reconciliation",
+              referenceType: "RECONCILIATION_ADJUSTMENT",
+              referenceId: invoiceId,
+              createdBy: user.id
+            });
+          }
+          const current = await repos.inventory.findById(line.item.id);
+          await repos.inventory.setQuantityAndStatus(line.item.id, { quantity: Number(current.quantity), status: "reconciled", reconciledAt: payload.reconciliationDate || null, expectedVersion: current.version });
+        }
+      }
+
       for (const line of normalizedLines) {
-        if (payload.receiveIntoStock || line.receiveIntoStock) {
+        if (!payload.finalizeItems && (payload.receiveIntoStock || line.receiveIntoStock)) {
           const qtyToReceive = line.receivedQuantity ?? line.invoicedQuantity;
           if (qtyToReceive > 0) {
             await stockMovementService.recordMovement({
@@ -287,6 +318,20 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
 
       const existingLines = await repos.purchaseInvoices.listLinesByInvoiceId(invoiceId);
       await assertUserCanAccessInvoiceLines(user, existingLines);
+      for (const line of existingLines) {
+        const linkedItem = await repos.inventory.findById(line.inventoryItemId);
+        if (linkedItem?.status === "reconciled" || linkedItem?.status === "finalized") {
+          throw new ConflictError("This invoice contains finalized reconciliation entries and cannot be edited. Use a separate stock adjustment for corrections.");
+        }
+      }
+
+      // Reconciled invoices represent finalized intake records and must remain
+      // immutable through this generic invoice-editing route as well.
+      if (existing.status === "reconciled") {
+        throw new ConflictError(
+          "This invoice has been reconciled and cannot be edited. Record a separate stock adjustment with a reason if a correction is needed."
+        );
+      }
 
       const supplier =
         payload.supplierId || payload.supplier
@@ -440,8 +485,11 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
       }
 
       const existingInvoice = await repos.purchaseInvoices.findLatestByItemId(item.id);
+      if (item.status === "finalized" || item.status === "reconciled" || existingInvoice?.status === "reconciled") {
+        throw new ConflictError("This intake has been finalized and cannot be reconciled or edited again. Record a separate stock adjustment with a reason if a correction is needed.");
+      }
       if (!isUpdate && existingInvoice) {
-        throw new ConflictError("An invoice already exists for this item. Use PUT to update reconciliation.");
+        throw new ConflictError("An invoice already exists for this item. Use PUT only while reconciliation is still pending.");
       }
       if (isUpdate && !existingInvoice) {
         throw new NotFoundError("No existing invoice found for this item. Use POST to create one.");
@@ -607,6 +655,7 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
 
       await repos.purchaseInvoices.replacePayments(invoiceId, payload.payments, user.id);
 
+      const finalItemStatus = payload.status === "reconciled" ? "reconciled" : "pending";
       const qtyDelta = round2(verifiedQty - Number(item.quantity));
       if (Math.abs(qtyDelta) > 0.0001) {
         await stockMovementService.recordMovement({
@@ -617,12 +666,14 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
           referenceType: "PURCHASE_INVOICE",
           referenceId: invoiceId,
           createdBy: user.id,
-          nextStatus: payload.status
+          nextStatus: finalItemStatus,
+          reconciledAt: payload.reconciliationDate || null
         });
       } else {
         await repos.inventory.setQuantityAndStatus(item.id, {
           quantity: verifiedQty,
-          status: payload.status,
+          status: finalItemStatus,
+          reconciledAt: payload.reconciliationDate || null,
           expectedQuantity: round2(item.quantity),
           expectedVersion: item.version
         });
@@ -632,7 +683,8 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
         itemId: item.id,
         invoiceId,
         supplierId: supplier.id,
-        status: payload.status,
+        status: finalItemStatus,
+        invoiceStatus,
         subtotal,
         discount,
         taxAmount,

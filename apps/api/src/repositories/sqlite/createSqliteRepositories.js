@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { ConflictError } from "../../errors.js";
+import { ConflictError, ValidationError } from "../../errors.js";
 
 function escapeLikePattern(value) {
   return String(value || "").replace(/[\\%_]/g, "\\$&");
@@ -35,7 +35,12 @@ function mapInventoryRow(row) {
     location: row.location,
     pack_dimension: row.pack_dimension ?? null,
     packDimension: row.pack_dimension ?? null,
+    numberOfUnits: Number(row.number_of_units ?? 1),
+    packageTypeId: row.package_type_id ?? null,
+    packageTypeName: row.package_type_name_snapshot ?? null,
     status: row.status,
+    reconciledAt: row.reconciled_at ?? null,
+    reconciled_at: row.reconciled_at ?? null,
     version: Number(row.version ?? 1),
     image: row.image ?? null,
     notes: row.notes ?? null,
@@ -129,6 +134,19 @@ function mapInvoiceLineRow(row) {
     verificationStatus: row.verification_status,
     createdAt: row.created_at,
     updatedAt: row.updated_at
+  };
+}
+
+function mapInvoiceIntakeRow(row) {
+  if(!row)return null;
+  return {
+    id:row.id,intakeDate:row.intake_date,supplierName:row.supplier_name ?? null,
+    billImagePath:row.bill_image_path,status:row.status,reconciliationDate:row.reconciliation_date ?? null,
+    invoiceNumber:row.invoice_number ?? null,invoiceDate:row.invoice_date ?? null,purchaseMethod:row.purchase_method ?? null,
+    subtotal:Number(row.subtotal || 0),discount:Number(row.discount || 0),taxAmount:Number(row.tax_amount || 0),
+    otherCharges:Number(row.other_charges || 0),totalAmount:Number(row.total_amount || 0),
+    payments:JSON.parse(row.payments_json || "[]"),notes:row.notes ?? null,
+    createdBy:row.created_by,reconciledBy:row.reconciled_by ?? null,createdAt:row.created_at,updatedAt:row.updated_at
   };
 }
 
@@ -335,16 +353,107 @@ export function createSqliteRepositories(db) {
 
   const categories = {
     async exists(name) {
-      return runSerialized(() => Boolean(db.prepare("SELECT name FROM categories WHERE name = ?").get(name)));
+      return runSerialized(() => Boolean(db.prepare("SELECT name FROM categories WHERE lower(trim(name)) = lower(trim(?))").get(String(name || "").trim())));
+    },
+    async listCategories() {
+      return runSerialized(() => {
+        const rows = db.prepare(`
+          SELECT c.name AS category_name, c.description, c.created_at,
+            sc.id AS subcategory_id, sc.name AS subcategory_name
+          FROM categories c
+          LEFT JOIN subcategories sc ON sc.category_name = c.name
+          ORDER BY c.rowid ASC, sc.rowid ASC
+        `).all();
+        const map = new Map();
+        for (const row of rows) {
+          if (!map.has(row.category_name)) map.set(row.category_name, {
+            id: row.category_name, name: row.category_name, description: row.description ?? null,
+            createdAt: row.created_at, subcategories: []
+          });
+          if (row.subcategory_id) map.get(row.category_name).subcategories.push({
+            id: row.subcategory_id, name: row.subcategory_name
+          });
+        }
+        return [...map.values()];
+      });
+    },
+    async createCategory({ name, description = null }) {
+      return runSerialized(() => {
+        const cleanName = String(name || "").trim();
+        try {
+          db.prepare("INSERT INTO categories (name, description) VALUES (?, ?)").run(cleanName, description || null);
+        } catch (error) {
+          if (String(error.message || "").includes("UNIQUE")) throw new ConflictError(`Category '${cleanName}' already exists`);
+          throw error;
+        }
+        return { id: cleanName, name: cleanName, description: description || null, subcategories: [] };
+      });
+    },
+    async updateCategory(id, fields) {
+      return transactionManager.runInTransaction(async () => runSerialized(() => {
+        const oldName = String(id);
+        const existing = db.prepare("SELECT name, description FROM categories WHERE name = ?").get(oldName);
+        if (!existing) return null;
+        const nextName = fields.name !== undefined ? String(fields.name).trim() : oldName;
+        const nextDescription = fields.description !== undefined ? fields.description : existing.description;
+        if (nextName !== oldName) {
+          const duplicate = db.prepare("SELECT name FROM categories WHERE lower(trim(name)) = lower(trim(?))").get(nextName);
+          if (duplicate) throw new ConflictError(`Category '${nextName}' already exists`);
+          db.prepare("INSERT INTO categories (name, description) VALUES (?, ?)").run(nextName, nextDescription || null);
+          db.prepare("UPDATE subcategories SET category_name = ? WHERE category_name = ?").run(nextName, oldName);
+          db.prepare("UPDATE inventory_items SET category = ? WHERE category = ?").run(nextName, oldName);
+          db.prepare("UPDATE users SET assigned_category = ? WHERE assigned_category = ?").run(nextName, oldName);
+          db.prepare("DELETE FROM categories WHERE name = ?").run(oldName);
+        } else {
+          db.prepare("UPDATE categories SET description = ? WHERE name = ?").run(nextDescription || null, oldName);
+        }
+        return { id: nextName, name: nextName, description: nextDescription || null };
+      }));
+    },
+    async deleteCategory(id) {
+      return transactionManager.runInTransaction(async () => runSerialized(() => {
+        const name = String(id);
+        const existing = db.prepare("SELECT name, description FROM categories WHERE name = ?").get(name);
+        if (!existing) return null;
+        const usage = db.prepare("SELECT COUNT(*) AS count FROM inventory_items WHERE category = ?").get(name)?.count || 0;
+        const assignments = db.prepare("SELECT COUNT(*) AS count FROM users WHERE assigned_category = ?").get(name)?.count || 0;
+        if (Number(usage) > 0 || Number(assignments) > 0) throw new ConflictError("This category is still referenced by inventory items or team accounts and cannot be deleted.");
+        db.prepare("DELETE FROM subcategories WHERE category_name = ?").run(name);
+        db.prepare("DELETE FROM categories WHERE name = ?").run(name);
+        return { id: name, ...existing };
+      }));
+    },
+    async updateSubcategory(id, { name }) {
+      return transactionManager.runInTransaction(async () => runSerialized(() => {
+        const existing = db.prepare("SELECT id, category_name, name FROM subcategories WHERE id = ?").get(String(id));
+        if (!existing) return null;
+        const cleanName = String(name || "").trim();
+        const duplicate = db.prepare("SELECT id FROM subcategories WHERE category_name = ? AND lower(trim(name)) = lower(trim(?)) AND id <> ?")
+          .get(existing.category_name, cleanName, String(id));
+        if (duplicate) throw new ConflictError("That subcategory already exists in this category.");
+        db.prepare("UPDATE subcategories SET name = ? WHERE id = ?").run(cleanName, String(id));
+        db.prepare("UPDATE inventory_items SET subcategory = ? WHERE category = ? AND subcategory = ?")
+          .run(cleanName, existing.category_name, existing.name);
+        return { id: String(id), name: cleanName, category: existing.category_name };
+      }));
+    },
+    async deleteSubcategory(id) {
+      return transactionManager.runInTransaction(async () => runSerialized(() => {
+        const existing = db.prepare("SELECT id, category_name, name FROM subcategories WHERE id = ?").get(String(id));
+        if (!existing) return null;
+        const usage = db.prepare("SELECT COUNT(*) AS count FROM inventory_items WHERE category = ? AND subcategory = ?")
+          .get(existing.category_name, existing.name)?.count || 0;
+        if (Number(usage) > 0) throw new ConflictError("This subcategory is already used by inventory items and cannot be deleted.");
+        db.prepare("DELETE FROM subcategories WHERE id = ?").run(String(id));
+        return { id: String(id), name: existing.name, category: existing.category_name };
+      }));
     },
     async listSubcategoriesMap() {
       return runSerialized(() => {
         const catRows = db.prepare("SELECT name FROM categories ORDER BY rowid ASC").all();
         const subRows = db.prepare("SELECT category_name, name FROM subcategories ORDER BY rowid ASC").all();
         const map = {};
-        for (const cat of catRows) {
-          map[cat.name] = [];
-        }
+        for (const cat of catRows) map[cat.name] = [];
         for (const row of subRows) {
           if (!map[row.category_name]) map[row.category_name] = [];
           map[row.category_name].push(row.name);
@@ -364,39 +473,37 @@ export function createSqliteRepositories(db) {
       return transactionManager.runInTransaction(async () => {
         const cleanCategory = String(categoryName || "").trim();
         const cleanSub = String(subcategoryName || "").trim();
-
-        db.prepare("INSERT OR IGNORE INTO categories (name, description) VALUES (?, ?)").run(
-          cleanCategory,
-          `${cleanCategory} inventory category`
-        );
-
-        const existing = db
-          .prepare("SELECT id, name FROM subcategories WHERE category_name = ? AND lower(name) = lower(?)")
-          .get(cleanCategory, cleanSub);
-
+        const categoryExists = await this.exists(cleanCategory);
+        if (!categoryExists) throw new ValidationError(`Unknown category: ${cleanCategory}`);
+        const existing = await this.findCanonicalSubcategory(cleanCategory, cleanSub);
         if (!existing) {
-          db.prepare("INSERT INTO subcategories (id, category_name, name) VALUES (?, ?, ?)").run(
-            `SUB-${randomUUID().slice(0, 8).toUpperCase()}`,
-            cleanCategory,
-            cleanSub
-          );
+          db.prepare("INSERT INTO subcategories (id, category_name, name) VALUES (?, ?, ?)")
+            .run(`SUB-${randomUUID().slice(0, 8).toUpperCase()}`, cleanCategory, cleanSub);
         }
-
-        const list = db
-          .prepare("SELECT name FROM subcategories WHERE category_name = ? ORDER BY rowid ASC")
-          .all(cleanCategory)
-          .map((r) => r.name);
-
-        return {
-          category: cleanCategory,
-          subcategories: list,
-          added: existing ? existing.name : cleanSub,
-          alreadyExists: Boolean(existing)
-        };
+        const list = db.prepare("SELECT name FROM subcategories WHERE category_name = ? ORDER BY rowid ASC")
+          .all(cleanCategory).map((r) => r.name);
+        return { category: cleanCategory, subcategories: list, added: existing || cleanSub, alreadyExists: Boolean(existing) };
       });
     }
   };
 
+  const packageTypes = {
+    async list({ activeOnly = true } = {}) {
+      return runSerialized(() => db.prepare("SELECT id,name,is_active,created_at,updated_at FROM package_types WHERE (? = 0 OR is_active = 1) ORDER BY name COLLATE NOCASE").all(activeOnly ? 1 : 0).map(row => ({ id:Number(row.id), name:row.name, isActive:Boolean(row.is_active), createdAt:row.created_at, updatedAt:row.updated_at })));
+    },
+    async findActiveById(id) {
+      return runSerialized(() => { const row=db.prepare("SELECT id,name,is_active FROM package_types WHERE id=? AND is_active=1").get(Number(id)); return row ? {id:Number(row.id),name:row.name,isActive:Boolean(row.is_active)} : null; });
+    },
+    async create({name,createdBy=null}) {
+      return runSerialized(() => { try { const result=db.prepare("INSERT INTO package_types(name,created_by) VALUES(?,?)").run(String(name).trim(),createdBy); return {id:Number(result.lastInsertRowid),name:String(name).trim(),isActive:true}; } catch(err) { if(String(err.message||"").includes("UNIQUE")) throw new ConflictError("That package type already exists"); throw err; } });
+    },
+    async update(id,{name}) {
+      return runSerialized(() => { try { const result=db.prepare("UPDATE package_types SET name=?,updated_at=datetime('now') WHERE id=?").run(String(name).trim(),Number(id)); if(!result.changes)return null; return {id:Number(id),name:String(name).trim(),isActive:true}; } catch(err) { if(String(err.message||"").includes("UNIQUE")) throw new ConflictError("That package type already exists"); throw err; } });
+    },
+    async deactivate(id) {
+      return runSerialized(() => { const row=db.prepare("SELECT id,name FROM package_types WHERE id=?").get(Number(id)); if(!row)return null; db.prepare("UPDATE package_types SET is_active=0,updated_at=datetime('now') WHERE id=?").run(Number(id)); return {id:Number(row.id),name:row.name,isActive:false}; });
+    }
+  };
   const suppliers = {
     async list({ search = "", activeOnly = false } = {}) {
       return runSerialized(() => {
@@ -544,6 +651,9 @@ export function createSqliteRepositories(db) {
       unit,
       location,
       packDimension = null,
+      numberOfUnits = 1,
+      packageTypeId = null,
+      packageTypeName = null,
       status = "pending",
       image = null,
       notes = null,
@@ -554,11 +664,11 @@ export function createSqliteRepositories(db) {
         db.prepare(`
           INSERT INTO inventory_items (
             id, description, category, subcategory, quantity, unit, location,
-            pack_dimension, status, version, image, notes, entered_at, created_by
+            pack_dimension, number_of_units, package_type_id, package_type_name_snapshot, status, version, image, notes, entered_at, created_by
           )
           VALUES (
             @id, @description, @category, @subcategory, @quantity, @unit, @location,
-            @packDimension, @status, 1, @image, @notes, @enteredAt, @createdBy
+            @packDimension, @numberOfUnits, @packageTypeId, @packageTypeName, @status, 1, @image, @notes, @enteredAt, @createdBy
           )
         `).run({
           id,
@@ -569,6 +679,9 @@ export function createSqliteRepositories(db) {
           unit,
           location,
           packDimension: packDimension || null,
+          numberOfUnits,
+          packageTypeId,
+          packageTypeName,
           status,
           image: image || null,
           notes: notes || null,
@@ -608,6 +721,9 @@ export function createSqliteRepositories(db) {
               unit = ?,
               location = ?,
               pack_dimension = ?,
+              number_of_units = COALESCE(?, number_of_units),
+              package_type_id = COALESCE(?, package_type_id),
+              package_type_name_snapshot = COALESCE(?, package_type_name_snapshot),
               image = ?,
               notes = ?,
               version = version + 1,
@@ -621,6 +737,9 @@ export function createSqliteRepositories(db) {
           fields.unit !== undefined ? fields.unit : existing.unit,
           fields.location !== undefined ? fields.location : existing.location,
           fields.packDimension !== undefined ? fields.packDimension : existing.packDimension,
+          fields.numberOfUnits !== undefined ? Number(fields.numberOfUnits) : null,
+          fields.packageTypeId !== undefined ? fields.packageTypeId : null,
+          fields.packageTypeName !== undefined ? fields.packageTypeName : null,
           fields.image !== undefined ? fields.image : existing.image,
           fields.notes !== undefined ? fields.notes : existing.notes,
           id,
@@ -642,7 +761,7 @@ export function createSqliteRepositories(db) {
         );
       });
     },
-    async setQuantityAndStatus(id, { quantity, status, expectedQuantity = undefined, expectedVersion = undefined }) {
+    async setQuantityAndStatus(id, { quantity, status, reconciledAt = null, expectedQuantity = undefined, expectedVersion = undefined }) {
       return runSerialized(() => {
         const existing = mapInventoryRow(
           db
@@ -659,6 +778,7 @@ export function createSqliteRepositories(db) {
           UPDATE inventory_items
           SET quantity = @quantity,
               status = COALESCE(@status, status),
+              reconciled_at = CASE WHEN @status = 'reconciled' THEN COALESCE(@reconciledAt, reconciled_at, datetime('now')) ELSE reconciled_at END,
               version = version + 1,
               updated_at = datetime('now')
           WHERE id = @id
@@ -668,6 +788,7 @@ export function createSqliteRepositories(db) {
           id,
           quantity,
           status: status ?? null,
+          reconciledAt: reconciledAt || null,
           expectedQuantity: expectedQuantity !== undefined ? Number(expectedQuantity) : null,
           expectedVersion: expectedVersion !== undefined ? Number(expectedVersion) : null
         });
@@ -1091,6 +1212,53 @@ export function createSqliteRepositories(db) {
           .map(mapPaymentRow);
       });
     }
+    ,
+    async createInvoiceIntake(data) {
+      return runSerialized(() => {
+        const id=data.id || `IINT-${randomUUID().slice(0,10).toUpperCase()}`;
+        db.prepare(`INSERT INTO invoice_intakes (id,intake_date,supplier_name,bill_image_path,created_by)
+          VALUES (@id,@intakeDate,@supplierName,@billImagePath,@createdBy)`).run({
+          id,intakeDate:data.intakeDate,supplierName:data.supplierName || null,
+          billImagePath:data.billImagePath,createdBy:data.createdBy
+        });
+        return this.findInvoiceIntakeById(id);
+      });
+    },
+    async listInvoiceIntakes({status=null,search=""}={}) {
+      return runSerialized(() => {
+        const q=String(search || "").trim();
+        const rows=db.prepare(`SELECT * FROM invoice_intakes
+          WHERE (@status IS NULL OR status=@status)
+            AND (@search='' OR COALESCE(supplier_name,'') LIKE @like OR id LIKE @like)
+          ORDER BY intake_date DESC,created_at DESC`).all({
+          status:status || null,search:q,like:`%${q}%`
+        });
+        return rows.map(mapInvoiceIntakeRow);
+      });
+    },
+    async findInvoiceIntakeById(id) {
+      return runSerialized(() => mapInvoiceIntakeRow(db.prepare("SELECT * FROM invoice_intakes WHERE id=?").get(id)));
+    },
+    async reconcileInvoiceIntake(id,data,userId) {
+      return runSerialized(() => {
+        const result=db.prepare(`UPDATE invoice_intakes SET status='reconciled',
+          reconciliation_date=datetime('now'),invoice_number=@invoiceNumber,invoice_date=@invoiceDate,
+          purchase_method=@purchaseMethod,subtotal=@subtotal,discount=@discount,tax_amount=@taxAmount,
+          other_charges=@otherCharges,total_amount=@totalAmount,payments_json=@paymentsJson,
+          notes=@notes,supplier_name=COALESCE(@supplierName,supplier_name),reconciled_by=@userId,updated_at=datetime('now')
+          WHERE id=@id AND status='pending'`).run({
+          id,invoiceNumber:data.invoiceNumber,invoiceDate:data.invoiceDate,purchaseMethod:data.purchaseMethod,
+          subtotal:data.subtotal,discount:data.discount,taxAmount:data.taxAmount,otherCharges:data.otherCharges,
+          totalAmount:data.totalAmount,supplierName:data.supplierName || null,paymentsJson:JSON.stringify(data.payments || []),notes:data.notes || null,userId
+        });
+        if(!result.changes){
+          const existing=this.findInvoiceIntakeById(id);
+          if(!existing)return null;
+          throw new ConflictError("This invoice intake has already been reconciled");
+        }
+        return this.findInvoiceIntakeById(id);
+      });
+    }
   };
 
   const idempotency = {
@@ -1357,6 +1525,7 @@ export function createSqliteRepositories(db) {
     categories,
     suppliers,
     inventory,
+    packageTypes,
     stockMovements,
     purchaseInvoices,
     idempotency,

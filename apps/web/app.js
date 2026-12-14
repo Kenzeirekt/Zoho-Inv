@@ -35,6 +35,8 @@ const getDefaultDraft = (category = "Food & Beverage") => ({
   unit: "kg",
   location: "Main Warehouse",
   pack: "",
+  numberOfUnits: 1,
+  packageTypeId: "",
   notes: "",
   category
 });
@@ -45,12 +47,24 @@ const state = {
   authToken: null,
   user: null,
   usersList: [],
+  categories: [],
+  packageTypes: [],
+  selectedItemIds: [],
+  batchQueue: [],
   page: "dashboard",
   items: [],
   selectedItem: null,
   selectedDetail: null,
   reconcileDraft: null,
   payments: [],
+  batchInvoiceDraft: null,
+  batchPayments: [],
+  queueTab: "items",
+  invoiceIntakes: [],
+  invoiceBillImage: null,
+  selectedInvoiceIntake: null,
+  invoiceIntakeDraft: null,
+  invoiceIntakePayments: [],
   searchQuery: "",
   statusFilter: "all",
   subcategories: JSON.parse(JSON.stringify(DEFAULT_SUBCATEGORIES)),
@@ -126,10 +140,13 @@ function resolveInitialApiBaseUrl() {
   } catch (_) {}
 
   const envBase = (typeof import.meta !== "undefined" && import.meta.env?.VITE_STOCKWISE_API_BASE) || "";
+  const runtimeContext = getWebRuntimeContext();
+  // On native installs, the API URL compiled into the APK is authoritative.
+  // This prevents stale per-device settings from sending an updated APK to an old server.
   const resolved = resolveInitialServerUrl({
-    savedUrl: saved,
-    envUrl: envBase,
-    runtimeContext: getWebRuntimeContext()
+    savedUrl: runtimeContext.isNative ? "" : saved,
+    envUrl: envBase || (runtimeContext.isNative ? saved : ""),
+    runtimeContext
   });
 
   if (resolved.clearedInvalidSavedUrl) {
@@ -188,6 +205,7 @@ function clearUserSessionState({ clearOfflineCaches = false } = {}) {
   state.user = null;
   state.items = [];
   state.usersList = [];
+  state.categories = [];
   state.selectedItem = null;
   state.selectedDetail = null;
   state.reconcileDraft = null;
@@ -376,16 +394,18 @@ async function refreshAppData() {
   const cachedItemsKey = getCachedItemsStorageKey(userId);
   const cachedSubKey = getCachedSubcategoriesStorageKey(userId);
   try {
-    const [items, subs] = await Promise.all([
-      api("/items"),
-      api("/subcategories").catch(() => null)
+    const [items, subs, categories, packageTypes, invoiceIntakes] = await Promise.all([
+      api("/items"), api("/subcategories").catch(() => null), api("/categories").catch(() => null), api("/package-types").catch(() => []), api("/invoice-intakes").catch(() => [])
     ]);
     state.items = items;
+    state.invoiceIntakes = Array.isArray(invoiceIntakes) ? invoiceIntakes : [];
     if (cachedItemsKey) writeJsonStorage(cachedItemsKey, items);
     if (subs) {
       state.subcategories = subs;
       if (cachedSubKey) writeJsonStorage(cachedSubKey, subs);
     }
+    if (categories) state.categories = categories;
+    state.packageTypes = Array.isArray(packageTypes) ? packageTypes : [];
     if (isAdminUser()) {
       state.usersList = await api("/users").catch(() => []);
     } else {
@@ -422,7 +442,8 @@ function syncIntakeDraftFromDom() {
   const qtyEl = document.querySelector("#intake-qty-input");
   const unitEl = document.querySelector("#intake-unit");
   const locEl = document.querySelector("#intake-location");
-  const packEl = document.querySelector("#intake-pack");
+  const unitsEl = document.querySelector("#intake-number-units");
+  const packageTypeEl = document.querySelector("#intake-package-type");
   const notesEl = document.querySelector("#intake-notes");
   const subEl = document.querySelector("#intake-subcategory-select");
 
@@ -431,7 +452,8 @@ function syncIntakeDraftFromDom() {
   if (qtyEl) state.intakeDraft.quantity = qtyEl.value;
   if (unitEl) state.intakeDraft.unit = unitEl.value;
   if (locEl) state.intakeDraft.location = locEl.value;
-  if (packEl) state.intakeDraft.pack = packEl.value;
+  if (unitsEl) state.intakeDraft.numberOfUnits = unitsEl.value;
+  if (packageTypeEl) state.intakeDraft.packageTypeId = packageTypeEl.value;
   if (notesEl) state.intakeDraft.notes = notesEl.value;
   if (subEl && subEl.value) state.intakeSubcategory = subEl.value;
 }
@@ -517,10 +539,16 @@ function renderMobileShell(pendingCount) {
 
   const pageTitle = {
     dashboard: "Overview",
-    intake: "Stock Intake",
-    selection: `Reconciliation (${pendingCount})`,
+    intake: "Inventory Intake",
+    "bulk-intake": "Bulk Intake",
+    "invoice-intake": "Invoice Intake",
+    "running-intake": "Running Intake",
+    selection: `Queue (${pendingCount})`,
+    inventory: "Inventory",
+    "invoice-reconciliation": "Invoice Reconciliation",
+    "batch-invoice": "Batch Reconcile to Single Invoice",
     reconciliation: state.reconcileDraft?.hasExistingInvoice ? "Invoice & Audit" : "Reconcile Item",
-    account: "Account & Sync"
+    account: "Settings"
   }[state.page] || "Overview";
 
   const firstName = (state.user.fullName || state.user.username || "Account").split(" ")[0];
@@ -532,6 +560,10 @@ function renderMobileShell(pendingCount) {
         <div class="phone-top-spacer" aria-hidden="true"></div>
 
         <div class="mobile-topbar">
+          <div class="desktop-brand" aria-label="Stockwise">
+            <div class="brand-mark">S</div>
+            <span>Stockwise</span>
+          </div>
           <div class="mobile-topbar-title">
             ${state.page === "reconciliation"
               ? `<button type="button" class="button secondary" style="min-height:32px;padding:4px 8px;font-size:12px" data-page="selection">←</button>`
@@ -542,7 +574,7 @@ function renderMobileShell(pendingCount) {
             </div>
           </div>
           <div class="mobile-topbar-actions">
-            <button type="button" class="user-chip-btn" data-page="account" title="Account and Sync Settings">
+            <button type="button" class="user-chip-btn" data-page="account" title="Settings">
               <span>${esc(firstName)}${esc(queueBadge)}</span>
             </button>
             ${state.page !== "intake" ? `<button type="button" class="button secondary" style="min-height:32px;padding:4px 10px;font-size:11px" data-page="intake">＋ Add</button>` : ""}
@@ -564,19 +596,12 @@ function renderMobileShell(pendingCount) {
         </div>
 
         <nav class="mobile-tab-bar">
-          <button type="button" class="tab-item ${state.page === "dashboard" ? "active" : ""}" data-page="dashboard">
-            <span class="tab-icon">⌂</span>
-            <span class="tab-label">Home</span>
-          </button>
-          <button type="button" class="tab-item ${state.page === "intake" ? "active" : ""}" data-page="intake">
-            <span class="tab-icon">＋</span>
-            <span class="tab-label">Intake</span>
-          </button>
-          <button type="button" class="tab-item ${state.page === "selection" || state.page === "reconciliation" ? "active" : ""}" data-page="selection">
-            <span class="tab-icon">☷</span>
-            <span class="tab-label">Queue</span>
-            ${pendingCount > 0 ? `<span class="tab-badge">${pendingCount}</span>` : ""}
-          </button>
+          <button type="button" class="tab-item ${state.page === "dashboard" ? "active" : ""}" data-page="dashboard"><span class="tab-icon">⌂</span><span class="tab-label">Home</span></button>
+          <button type="button" class="tab-item ${state.page === "intake" ? "active" : ""}" data-page="intake"><span class="tab-icon">＋</span><span class="tab-label">Inventory Intake</span></button>
+          <button type="button" class="tab-item ${state.page === "bulk-intake" || state.page === "invoice-intake" ? "active" : ""}" data-page="bulk-intake"><span class="tab-icon">▤</span><span class="tab-label">Bulk Intake</span></button>
+          <button type="button" class="tab-item ${state.page === "selection" || state.page === "reconciliation" || state.page === "batch-invoice" || state.page === "invoice-reconciliation" ? "active" : ""}" data-page="selection"><span class="tab-icon">☷</span><span class="tab-label">Queue</span>${pendingCount > 0 ? `<span class="tab-badge">${pendingCount}</span>` : ""}</button>
+          <button type="button" class="tab-item ${state.page === "inventory" ? "active" : ""}" data-page="inventory"><span class="tab-icon">▦</span><span class="tab-label">Inventory</span></button>
+          <button type="button" class="tab-item ${state.page === "account" ? "active" : ""}" data-page="account"><span class="tab-icon">⚙</span><span class="tab-label">Settings</span></button>
         </nav>
 
         <div class="phone-home-indicator"></div>
@@ -675,8 +700,14 @@ function renderCurrentPage() {
   switch (state.page) {
     case "dashboard": return dashboardPage();
     case "intake": return intakePage();
+    case "bulk-intake": return bulkIntakePage();
+    case "running-intake": return runningIntakePage();
+    case "invoice-intake": return invoiceIntakePage();
     case "selection": return selectionPage();
     case "reconciliation": return reconciliationPage();
+    case "batch-invoice": return batchInvoicePage();
+    case "inventory": return inventoryPage();
+    case "invoice-reconciliation": return invoiceIntakeReconciliationPage();
     case "account": return accountPage();
     default: return dashboardPage();
   }
@@ -721,7 +752,7 @@ function dashboardPage() {
     </div>
 
     <div class="panel" style="padding:14px">
-      ${items.filter((item) => item.status === "pending").slice(0, 6).map(mobileItemRow).join("") || '<div class="empty">All items are reconciled!</div>'}
+      ${items.filter((item) => item.status === "pending").slice(0, 6).map(mobileItemRow).join("") || '<div class="empty">All intake items are finalized!</div>'}
     </div>
   `;
 }
@@ -734,18 +765,19 @@ function mobileItemRow(item) {
           ${renderItemThumbnail(item)}
           <div style="min-width:0">
             <div class="item-name" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.description)}</div>
-            <div class="item-meta">${esc(item.category)} · ${esc(item.subcategory)} · ${esc(item.location)}${item.packDimension ? ` · ${esc(item.packDimension)}` : ""}</div>
+            <div class="item-meta">${esc(item.category)} · ${esc(item.subcategory)} · ${esc(item.location)}${item.numberOfUnits ? ` · ${item.numberOfUnits} × ` : ""}${item.packageTypeName ? esc(item.packageTypeName) : item.packDimension ? esc(item.packDimension) : ""}</div>
           </div>
         </div>
-        <span class="badge ${item.status}">${item.status === "pending" ? "Pending" : "Reconciled"}</span>
+        <span class="badge ${item.status === "pending" ? "pending" : "reconciled"}">${item.status === "pending" ? "Pending" : "Finalized"}</span>
       </div>
       <div class="mobile-card-body">
         <div>
           <span style="font-size:11px;color:var(--muted);font-weight:600">Stock:</span>
           <strong style="font-size:14px;color:var(--ink);font-variant-numeric:tabular-nums">${item.quantity} ${esc(item.unit)}</strong>
+          <div style="font-size:10px;color:var(--muted);margin-top:4px">Intake date: ${esc((item.enteredAt || item.entered_at || "").slice(0,10) || "—")}${item.status !== "pending" ? ` · Reconciliation date: ${esc((item.reconciledAt || item.reconciled_at || "").slice(0,10) || "—")}` : ""}</div>
         </div>
-        <button type="button" class="button ${item.status === "pending" ? "primary" : "secondary"}" style="min-height:36px;padding:5px 12px;font-size:12px" data-reconcile="${esc(item.id)}">
-          ${item.status === "pending" ? "Reconcile →" : "View Invoice"}
+        <button type="button" class="button ${item.status === "pending" ? "primary" : "secondary"}" style="min-height:36px;padding:5px 12px;font-size:12px" data-reconcile="${esc(item.id)}" ${item.status !== "pending" ? "disabled" : ""}>
+          ${item.status === "pending" ? "Reconcile →" : "Finalized"}
         </button>
       </div>
     </div>
@@ -754,8 +786,9 @@ function mobileItemRow(item) {
 
 function intakePage() {
   const draft = state.intakeDraft;
+  const canSelectAnyCategory = hasBusinessWideAccess();
   const canManageCatalog = hasBusinessWideAccess();
-  const categoryOptions = canManageCatalog
+  const categoryOptions = canSelectAnyCategory
     ? Object.keys(state.subcategories)
     : [state.user.assignedCategory || state.intakeCategory];
   const activeSubs = state.subcategories[state.intakeCategory] || [];
@@ -839,10 +872,10 @@ function intakePage() {
 
           <div class="field">
             <label>Category *</label>
-            <select name="category" id="intake-category-select" required ${canManageCatalog ? "" : "disabled"}>
+            <select name="category" id="intake-category-select" required ${canSelectAnyCategory ? "" : "disabled"}>
               ${categoryOptions.map((cat) => `<option value="${esc(cat)}" ${state.intakeCategory === cat ? "selected" : ""}>${esc(cat)}</option>`).join("")}
             </select>
-            ${!canManageCatalog ? `<input type="hidden" name="category" value="${esc(state.intakeCategory)}" />` : ""}
+            ${!canSelectAnyCategory ? `<input type="hidden" name="category" value="${esc(state.intakeCategory)}" />` : ""}
           </div>
 
           <div class="field">
@@ -916,16 +949,23 @@ function intakePage() {
           </div>
 
           <div class="field">
+            <label>Number of Units *</label>
+            <input name="numberOfUnits" id="intake-number-units" type="number" min="1" step="1" value="${esc(draft.numberOfUnits || 1)}" required>
+          </div>
+          <div class="field">
+            <label>Package Type *</label>
+            <select name="packageTypeId" id="intake-package-type" required>
+              <option value="">Select package type</option>
+              ${state.packageTypes.map((p) => `<option value="${p.id}" ${String(draft.packageTypeId) === String(p.id) ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
+            </select>
+          </div>
+          <div class="field">
             <label>Warehouse Location *</label>
             <select name="location" id="intake-location">
               ${["Main Warehouse", "Store Room A", "Store Room B", "Cold Storage"].map((loc) => `<option value="${loc}" ${draft.location === loc ? "selected" : ""}>${loc}</option>`).join("")}
             </select>
           </div>
 
-          <div class="field">
-            <label>Pack Dimension</label>
-            <input name="pack" id="intake-pack" value="${esc(draft.pack)}" placeholder="e.g. 5x2kg Packets">
-          </div>
 
           <div class="field full">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
@@ -958,45 +998,264 @@ function intakePage() {
   `;
 }
 
-function selectionPage() {
-  const items = visibleItems();
-  const filtered = items.filter((item) => {
-    const q = (state.searchQuery || "").toLowerCase();
-    const matchesQuery =
-      !q ||
-      item.description?.toLowerCase().includes(q) ||
-      item.category?.toLowerCase().includes(q) ||
-      item.subcategory?.toLowerCase().includes(q) ||
-      item.location?.toLowerCase().includes(q) ||
-      item.notes?.toLowerCase().includes(q);
-    const matchesStatus = state.statusFilter === "all" || item.status === state.statusFilter;
-    return matchesQuery && matchesStatus;
-  });
-
+function bulkIntakePage() {
   return `
-    <div class="toolbar">
-      <div>
-        <div class="eyebrow">Inventory Queue</div>
-        <h2>Select Item to Reconcile</h2>
-      </div>
-      <button type="button" class="button primary" data-page="intake">＋ Add Item</button>
-    </div>
+    <div class="toolbar"><div><div class="eyebrow">Bulk Intake</div><h2>Choose Intake Type</h2><p>Capture supplier bills separately from individual stock-item intake.</p></div></div>
+    <div class="grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px">
+      <button type="button" class="panel" data-bulk-mode="invoice" style="text-align:left;cursor:pointer;border:1px solid var(--line);padding:22px">
+        <div style="font-size:28px;margin-bottom:12px">🧾</div><h3>Invoice Intake</h3><p>Upload a bill image and record its intake date and optional supplier. Reconcile it later from Queue → Invoices.</p><span class="button primary">Start Invoice Intake →</span>
+      </button>
+      <button type="button" class="panel" data-bulk-mode="running" style="text-align:left;cursor:pointer;border:1px solid var(--line);padding:22px">
+        <div style="font-size:28px;margin-bottom:12px">📋</div><h3>Running Intake</h3><p>Reserved for a future running-intake workflow.</p><span class="button secondary">Coming later</span>
+      </button>
+    </div>`;
+}
 
+function runningIntakePage() {
+  return `<div class="panel"><div class="detail-header"><div><h2>Running Intake</h2><p>This workflow is reserved for a future implementation.</p></div><button class="button secondary" data-page="bulk-intake">← Back</button></div></div>`;
+}
+
+function invoiceIntakePage() {
+  return `
+    <div class="panel">
+      <div class="detail-header"><div><h2>Invoice Intake</h2><p>Upload the supplier bill now. Invoice details and payment information can be reconciled later.</p></div><button class="button secondary" data-page="bulk-intake">← Back</button></div>
+      <form id="invoice-intake-form" style="margin-top:14px">
+        <div class="form-grid">
+          <div class="field"><label>Intake Date *</label><input type="date" name="intakeDate" value="${todayDate()}" required></div>
+          <div class="field"><label>Supplier / Vendor</label><input name="supplierName" maxlength="160" placeholder="Optional supplier name"></div>
+          <div class="field full"><label>Bill Image *</label><input id="invoice-bill-image" type="file" accept="image/*"><small style="color:var(--muted)">Take a photo with your camera or choose an existing image from your gallery. Maximum 5 MB.</small></div>
+        </div>
+        ${state.invoiceBillImage?`<div style="margin-top:12px"><img src="${state.invoiceBillImage}" alt="Bill preview" style="max-width:100%;max-height:360px;object-fit:contain;border:1px solid var(--line);border-radius:10px"><button type="button" class="button secondary" id="remove-invoice-bill" style="margin-top:8px">Remove image</button></div>`:""}
+        <div class="form-actions"><button type="button" class="button secondary" data-page="bulk-intake">Cancel</button><button type="submit" class="button primary" ${state.invoiceBillImage?"":"disabled"}>Save Invoice Intake</button></div>
+      </form>
+    </div>`;
+}
+
+function getInvoiceIntakeDraft(row) {
+  if(!state.invoiceIntakeDraft || state.invoiceIntakeDraft.id!==row.id) {
+    state.invoiceIntakeDraft={id:row.id,supplierName:row.supplierName||"",invoiceNumber:"",invoiceDate:row.intakeDate||todayDate(),purchaseMethod:"Direct Supplier",subtotal:0,discount:0,taxAmount:0,otherCharges:0,notes:""};
+    state.invoiceIntakePayments=[];
+  }
+  return state.invoiceIntakeDraft;
+}
+
+function invoiceIntakeTotals() {
+  const d=state.invoiceIntakeDraft||{};
+  const subtotal=round2(d.subtotal),discount=round2(d.discount),tax=round2(d.taxAmount),other=round2(d.otherCharges);
+  const total=round2(Math.max(0,subtotal-discount+tax+other));
+  const paid=round2(state.invoiceIntakePayments.reduce((sum,p)=>sum+Number(p.amount||0),0));
+  return {subtotal,total,paid,outstanding:round2(total-paid)};
+}
+
+function invoiceIntakeReconciliationPage() {
+  const row=state.selectedInvoiceIntake;
+  if(!row)return invoiceQueuePage();
+  const d=getInvoiceIntakeDraft(row),{total,paid,outstanding}=invoiceIntakeTotals();
+  return `
+    <div class="panel">
+      <div class="detail-header"><div><h2>Invoice Reconciliation</h2><p>Intake date: ${esc(row.intakeDate)} · ${esc(row.supplierName||"Supplier not specified")}</p></div><button class="button secondary" data-page="selection">← Back to Queue</button></div>
+      ${row.billImageUrl?`<div style="margin:12px 0"><a href="${esc(row.billImageUrl)}" target="_blank" rel="noopener">Open uploaded bill image</a><br><img src="${esc(row.billImageUrl)}" alt="Uploaded supplier bill" style="max-width:100%;max-height:320px;object-fit:contain;border:1px solid var(--line);border-radius:10px;margin-top:8px"></div>`:""}
+      <form id="invoice-intake-reconcile-form">
+        <div class="section-title blue">Supplier & Invoice Details</div>
+        <div class="form-grid">
+          <div class="field"><label>Supplier / Vendor *</label><input name="supplier" value="${esc(row.supplierName||"")}" required></div>
+          <div class="field"><label>Invoice Date *</label><input type="date" name="invoiceDate" value="${esc(d.invoiceDate)}" required></div>
+          <div class="field"><label>Invoice Number *</label><input name="invoiceNumber" value="${esc(d.invoiceNumber)}" required></div>
+          <div class="field"><label>Purchase Method *</label><select name="purchaseMethod">${["Direct Supplier","Local Market","Online Marketplace","Wholesale Distributor"].map(x=>`<option value="${esc(x)}" ${d.purchaseMethod===x?"selected":""}>${esc(x)}</option>`).join("")}</select></div>
+        </div>
+        <div class="section-title amber">Financial Breakdown</div>
+        <div class="form-grid">
+          <div class="field"><label>Subtotal (₹) *</label><input name="subtotal" type="number" min="0" step="0.01" value="${esc(d.subtotal)}" required></div>
+          <div class="field"><label>Discount (₹)</label><input name="discount" type="number" min="0" step="0.01" value="${esc(d.discount)}"></div>
+          <div class="field"><label>Tax / GST (₹)</label><input name="taxAmount" type="number" min="0" step="0.01" value="${esc(d.taxAmount)}"></div>
+          <div class="field"><label>Other Charges / Freight (₹)</label><input name="otherCharges" type="number" min="0" step="0.01" value="${esc(d.otherCharges)}"></div>
+        </div>
+        <div class="financial-summary">
+          <div class="money-card total"><small>Total Invoice Amount</small><strong id="invoice-intake-total">${money(total)}</strong></div>
+          <div class="money-card"><small>Total Paid</small><strong id="invoice-intake-paid">${money(paid)}</strong></div>
+          <div class="money-card outstanding"><small>Outstanding Balance</small><strong id="invoice-intake-outstanding">${money(outstanding)}</strong></div>
+        </div>
+        <div class="section-title purple" style="justify-content:space-between"><span>Payment Details</span><button type="button" class="button secondary" id="invoice-intake-add-payment">＋ Add Split Payment</button></div>
+        <div id="invoice-intake-payments">
+          ${state.invoiceIntakePayments.length?state.invoiceIntakePayments.map((p,i)=>`
+            <div class="payment-edit-card" style="margin-bottom:10px">
+              <div class="payment-edit-head"><span>Payment #${i+1}</span><button type="button" class="button danger" data-invoice-intake-remove-payment="${i}">Remove</button></div>
+              <div class="form-grid">
+                <div class="field"><label>Date *</label><input type="date" data-invoice-pay-field="paymentDate" data-idx="${i}" value="${esc(p.paymentDate)}" required></div>
+                <div class="field"><label>Amount (₹) *</label><input type="number" min="0.01" step="0.01" data-invoice-pay-field="amount" data-idx="${i}" value="${esc(p.amount)}" required></div>
+                <div class="field"><label>Method *</label><select data-invoice-pay-field="paymentMethod" data-idx="${i}">${["UPI","NEFT","Bank Transfer","Cash","Card","Cheque"].map(x=>`<option value="${x}" ${p.paymentMethod===x?"selected":""}>${x}</option>`).join("")}</select></div>
+                <div class="field"><label>Source *</label><input data-invoice-pay-field="paymentSource" data-idx="${i}" value="${esc(p.paymentSource)}" required></div>
+                <div class="field full"><label>Transaction Reference</label><input data-invoice-pay-field="transactionReference" data-idx="${i}" value="${esc(p.transactionReference||"")}"></div>
+              </div>
+            </div>`).join(""):'<div class="empty">No payments recorded yet. Add a payment if the bill has already been paid.</div>'}
+        </div>
+        <div class="field" style="margin-top:12px"><label>Invoice Notes</label><textarea name="notes">${esc(d.notes)}</textarea></div>
+        <div class="form-actions"><button type="button" class="button secondary" data-page="selection">Cancel</button><button type="submit" class="button primary">Save Invoice Reconciliation</button></div>
+      </form>
+    </div>`;
+}
+
+function selectionPage() {
+  if (state.queueTab === "invoices") return invoiceQueuePage();
+  const items = visibleItems().filter(item => item.status === "pending");
+  const q = (state.searchQuery || "").toLowerCase();
+  const filtered = items.filter(item => !q || [item.description,item.category,item.subcategory,item.location,item.notes].some(v=>String(v||"").toLowerCase().includes(q)));
+  const eligible = filtered;
+  const selectedCount = state.selectedItemIds.length;
+  const allSelected = eligible.length > 0 && eligible.every(item => state.selectedItemIds.includes(item.id));
+  return `
+    <div class="toolbar"><div><div class="eyebrow">Inventory Queue</div><h2>Items Awaiting Reconciliation</h2></div><button type="button" class="button primary" data-page="intake">＋ Add Item</button></div>
     <div class="panel" style="padding:15px">
-      <div class="filters" style="margin-bottom:14px">
-        <input class="search" id="item-search" placeholder="Search items, subcategory, location, notes..." value="${esc(state.searchQuery)}">
-        <select id="status-filter" style="width:auto;min-width:140px">
-          <option value="all" ${state.statusFilter === "all" ? "selected" : ""}>All Statuses</option>
-          <option value="pending" ${state.statusFilter === "pending" ? "selected" : ""}>Pending Only</option>
-          <option value="reconciled" ${state.statusFilter === "reconciled" ? "selected" : ""}>Reconciled Only</option>
-        </select>
+      <div style="display:flex;gap:8px;margin-bottom:14px">
+        <button class="button ${state.queueTab==="items"?"primary":"secondary"}" data-queue-tab="items">Items</button>
+        <button class="button ${state.queueTab==="invoices"?"primary":"secondary"}" data-queue-tab="invoices">Invoices (${state.invoiceIntakes.filter(x=>x.status==="pending").length})</button>
       </div>
-
+      <div class="filters" style="margin-bottom:14px"><input class="search" id="item-search" placeholder="Search pending items..." value="${esc(state.searchQuery)}"></div>
+      ${hasBusinessWideAccess() ? `
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+          <label style="display:flex;align-items:center;gap:7px;font-size:12px;font-weight:600"><input type="checkbox" data-select-all ${allSelected?"checked":""} ${eligible.length?"":"disabled"}> Select all eligible</label>
+        </div>
+        ${selectedCount ? `
+          <div class="batch-toolbar" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;padding:10px;background:#f5f8f7;border:1px solid var(--line);border-radius:10px">
+            <button class="button secondary" data-batch-action="count">View Selected Count (${selectedCount})</button>
+            <button class="button secondary" data-batch-action="individual">Reconcile Selected</button>
+            <button class="button primary" data-batch-action="single-invoice">Batch Reconcile to Single Invoice</button>
+            <button class="button secondary" data-batch-action="clear">Clear Selection</button>
+          </div>` : ""}
+      ` : ""}
       <div id="item-list-container">
-        ${filtered.length ? filtered.map(mobileItemRow).join("") : '<div class="empty">No inventory items match your search.</div>'}
+        ${filtered.length ? filtered.map(item=>`<div style="display:flex;align-items:stretch;gap:8px">${hasBusinessWideAccess()? `<label style="display:flex;align-items:center;padding:0 4px"><input type="checkbox" data-select-item="${esc(item.id)}" ${state.selectedItemIds.includes(item.id)?"checked":""} aria-label="Select ${esc(item.description)}"></label>`:""}<div style="flex:1;min-width:0">${mobileItemRow(item)}</div></div>`).join("") : '<div class="empty">No items are awaiting reconciliation.</div>'}
       </div>
-    </div>
-  `;
+    </div>`;
+}
+
+function invoiceQueuePage() {
+  const rows=state.invoiceIntakes.filter(x=>x.status==="pending");
+  return `
+    <div class="toolbar"><div><div class="eyebrow">Inventory Queue</div><h2>Invoices Awaiting Reconciliation</h2></div></div>
+    <div class="panel" style="padding:15px">
+      <div style="display:flex;gap:8px;margin-bottom:14px">
+        <button class="button secondary" data-queue-tab="items">Items</button>
+        <button class="button primary" data-queue-tab="invoices">Invoices (${rows.length})</button>
+      </div>
+      ${rows.length?rows.map(row=>`
+        <div class="mobile-item-card" style="margin-bottom:10px">
+          <div class="mobile-card-top"><div><div class="item-name">Invoice intake · ${esc(row.id)}</div><div class="item-meta">${esc(row.supplierName || "Supplier not specified")}</div></div><span class="badge pending">Pending</span></div>
+          <div class="mobile-card-body"><div><div style="font-size:11px;color:var(--muted)">Intake date</div><strong>${esc(row.intakeDate)}</strong></div><button class="button primary" data-reconcile-invoice-intake="${esc(row.id)}">Reconcile Invoice →</button></div>
+        </div>`).join(""):'<div class="empty">No invoices are awaiting reconciliation.</div>'}
+    </div>`;
+}
+
+function inventoryPage() {
+  const items=visibleItems().filter(item=>item.status==="reconciled"||item.status==="finalized");
+  const q=(state.searchQuery||"").toLowerCase();
+  const filtered=items.filter(item=>!q||[item.description,item.category,item.subcategory,item.location].some(v=>String(v||"").toLowerCase().includes(q)));
+  return `
+    <div class="toolbar"><div><div class="eyebrow">Finalized Stock</div><h2>Inventory</h2><p>Reconciled items available in stock.</p></div></div>
+    <div class="panel" style="padding:15px"><div class="filters" style="margin-bottom:14px"><input class="search" id="item-search" placeholder="Search inventory..." value="${esc(state.searchQuery)}"></div>
+      ${filtered.length?filtered.map(mobileItemRow).join(""):'<div class="empty">No finalized inventory items yet. Reconciled queue items will appear here.</div>'}
+    </div>`;
+}
+
+function getBatchInvoiceDraft(selected) {
+  const selectedIds = selected.map(item => item.id);
+  if (!state.batchInvoiceDraft || JSON.stringify(state.batchInvoiceDraft.selectedIds) !== JSON.stringify(selectedIds)) {
+    state.batchInvoiceDraft = {
+      selectedIds, invoiceDate: todayDate(), reconciliationDate: todayDate(), invoiceNumber: "", supplier: "",
+      purchaseMethod: "Direct Supplier", discount: 0, taxAmount: 0, otherCharges: 0, notes: "",
+      lines: selected.map(item => ({ inventoryItemId:item.id, invoiceQuantity:Number(item.quantity||0), verifiedQuantity:Number(item.quantity||0), unitPrice:0 }))
+    };
+    state.batchPayments = [];
+  }
+  return state.batchInvoiceDraft;
+}
+
+function computeBatchInvoiceTotals() {
+  const draft=state.batchInvoiceDraft;
+  if(!draft)return {subtotal:0,total:0,paid:0,outstanding:0};
+  const subtotal=round2(draft.lines.reduce((sum,line)=>sum+Number(line.invoiceQuantity||0)*Number(line.unitPrice||0),0));
+  const total=round2(Math.max(0,subtotal-round2(draft.discount)+round2(draft.taxAmount)+round2(draft.otherCharges)));
+  const paid=round2(state.batchPayments.reduce((sum,p)=>sum+Number(p.amount||0),0));
+  return {subtotal,total,paid,outstanding:round2(total-paid)};
+}
+
+function syncBatchInvoiceDraftFromDom() {
+  const draft=state.batchInvoiceDraft,form=document.querySelector("#batch-invoice-form");
+  if(!draft||!form)return;
+  const data=new FormData(form);
+  for(const field of ["invoiceDate","reconciliationDate","invoiceNumber","supplier","purchaseMethod","discount","taxAmount","otherCharges","notes"])
+    if(data.has(field))draft[field]=["discount","taxAmount","otherCharges"].includes(field)?Number(data.get(field)||0):data.get(field);
+  draft.lines.forEach((line,index)=>{
+    line.invoiceQuantity=Number(data.get("invoiceQty-"+index)||0);
+    line.verifiedQuantity=Number(data.get("verifiedQty-"+index)||0);
+    line.unitPrice=Number(data.get("unitPrice-"+index)||0);
+  });
+  document.querySelectorAll("[data-batch-pay-field]").forEach(el=>{
+    const index=Number(el.dataset.idx),field=el.dataset.batchPayField;
+    if(state.batchPayments[index])state.batchPayments[index][field]=field==="amount"?Number(el.value||0):el.value;
+  });
+}
+
+function updateBatchInvoiceSummaryDom() {
+  const {subtotal,total,paid,outstanding}=computeBatchInvoiceTotals();
+  const sub=document.querySelector("#batch-invoice-subtotal");
+  if(sub)sub.value=money(subtotal);
+  const values={"#batch-summary-total":money(total),"#batch-summary-paid":money(paid),"#batch-summary-outstanding":money(outstanding)};
+  Object.entries(values).forEach(([selector,value])=>{const el=document.querySelector(selector);if(el)el.textContent=value;});
+}
+
+function batchInvoicePage() {
+  const selected=state.items.filter(item=>state.selectedItemIds.includes(item.id)&&item.status==="pending");
+  if(!selected.length)return selectionPage();
+  const draft=getBatchInvoiceDraft(selected),{subtotal,total,paid,outstanding}=computeBatchInvoiceTotals();
+  return `
+    <div class="panel"><div class="detail-header"><div><h2>Batch Reconcile to Single Invoice</h2><p>${selected.length} entries will be reconciled against one supplier bill.</p></div><button class="button secondary" data-page="selection">← Back</button></div>
+      <form id="batch-invoice-form">
+        <div class="section-title blue">Supplier & Invoice Details</div>
+        <div class="form-grid">
+          <div class="field"><label>Invoice Date *</label><input name="invoiceDate" type="date" value="${esc(draft.invoiceDate)}" required></div>
+          <div class="field"><label>Reconciliation Date *</label><input name="reconciliationDate" type="date" value="${esc(draft.reconciliationDate||todayDate())}" required></div>
+          <div class="field"><label>Invoice Number *</label><input name="invoiceNumber" value="${esc(draft.invoiceNumber)}" required></div>
+          <div class="field"><label>Supplier / Vendor *</label><input name="supplier" value="${esc(draft.supplier)}" placeholder="Enter supplier name" required></div>
+          <div class="field"><label>Purchase Method *</label><select name="purchaseMethod">${["Direct Supplier","Local Market","Online Marketplace","Wholesale Distributor"].map(x=>`<option value="${esc(x)}" ${draft.purchaseMethod===x?"selected":""}>${esc(x)}</option>`).join("")}</select></div>
+        </div>
+        <div class="section-title amber">Invoice Lines & Physical Verification</div>
+        <p style="font-size:12px;color:var(--muted)">Enter the bill quantity, physically verified quantity and unit price for each item. Differences are posted as separate stock adjustments.</p>
+        ${selected.map((item,i)=>{const line=draft.lines[i];return `<div class="payment-edit-card" style="margin-bottom:10px"><strong>${esc(item.description)}</strong><div style="font-size:11px;color:var(--muted);margin:3px 0 9px">Current stock: ${item.quantity} ${esc(item.unit)}</div><div class="form-grid">
+          <div class="field"><label>Invoice Quantity (${esc(item.unit)}) *</label><input name="invoiceQty-${i}" type="number" min="0.001" step="0.001" value="${esc(line.invoiceQuantity)}" required></div>
+          <div class="field"><label>Verified Quantity (${esc(item.unit)}) *</label><input name="verifiedQty-${i}" type="number" min="0" step="0.001" value="${esc(line.verifiedQuantity)}" required></div>
+          <div class="field"><label>Unit Price (₹ / ${esc(item.unit)}) *</label><input name="unitPrice-${i}" type="number" min="0" step="0.01" value="${esc(line.unitPrice)}" required></div>
+        </div></div>`;}).join("")}
+        <div class="field" style="margin-top:12px"><label>Invoice Notes</label><textarea name="notes">${esc(draft.notes)}</textarea></div>
+        <div class="section-title amber">Financial Breakdown</div>
+        <div class="form-grid">
+          <div class="field"><label>Subtotal (₹)</label><input id="batch-invoice-subtotal" value="${money(subtotal)}" readonly></div>
+          <div class="field"><label>Discount (₹)</label><input name="discount" type="number" min="0" step="0.01" value="${esc(draft.discount)}"></div>
+          <div class="field"><label>Tax / GST (₹)</label><input name="taxAmount" type="number" min="0" step="0.01" value="${esc(draft.taxAmount)}"></div>
+          <div class="field full"><label>Other Charges / Freight (₹)</label><input name="otherCharges" type="number" min="0" step="0.01" value="${esc(draft.otherCharges)}"></div>
+        </div>
+        <div class="financial-summary">
+          <div class="money-card total"><small>Total Invoice Amount</small><strong id="batch-summary-total">${money(total)}</strong></div>
+          <div class="money-card"><small>Total Paid</small><strong id="batch-summary-paid">${money(paid)}</strong></div>
+          <div class="money-card outstanding"><small>Outstanding Balance</small><strong id="batch-summary-outstanding" style="${outstanding < -0.01 ? "color:var(--danger)" : ""}">${money(outstanding)}</strong></div>
+        </div>
+        <div class="section-title purple" style="justify-content:space-between"><span>Payment Details</span><button type="button" class="button secondary" style="min-height:36px;padding:4px 10px;font-size:11.5px" id="batch-add-payment-btn">＋ Add Split Payment</button></div>
+        <div class="payment-list" id="batch-payment-list-container">
+          ${state.batchPayments.length===0?`<div class="empty" style="padding:18px 10px">No payments added yet. Add payment entries for amounts paid against this shared invoice.</div>`:state.batchPayments.map((payment,idx)=>`
+            <div class="payment-edit-card" data-batch-payment-idx="${idx}">
+              <div class="payment-edit-head"><span>Payment #${idx+1}</span><button type="button" class="button danger" style="min-height:34px;padding:3px 9px;font-size:11px" data-batch-remove-payment="${idx}">Remove</button></div>
+              <div class="form-grid">
+                <div class="field"><label>Date *</label><input type="date" data-batch-pay-field="paymentDate" data-idx="${idx}" value="${esc(payment.paymentDate)}" required></div>
+                <div class="field"><label>Amount (₹) *</label><input type="number" min="0.01" step="0.01" data-batch-pay-field="amount" data-idx="${idx}" value="${esc(payment.amount)}" required></div>
+                <div class="field"><label>Method *</label><select data-batch-pay-field="paymentMethod" data-idx="${idx}">${["UPI","NEFT","Bank Transfer","Cash","Card","Cheque"].map(m=>`<option value="${esc(m)}" ${payment.paymentMethod===m?"selected":""}>${esc(m)}</option>`).join("")}</select></div>
+                <div class="field"><label>Source *</label><input data-batch-pay-field="paymentSource" data-idx="${idx}" value="${esc(payment.paymentSource)}" placeholder="e.g. Business Bank A/c" required></div>
+                <div class="field full"><label>Transaction Reference</label><input data-batch-pay-field="transactionReference" data-idx="${idx}" value="${esc(payment.transactionReference||"")}" placeholder="UTR / Receipt / Cheque #"></div>
+              </div>
+            </div>`).join("")}
+        </div>
+        <div class="form-actions"><button type="button" class="button secondary" data-page="selection">Cancel</button><button type="submit" class="button primary">Save Invoice & Reconcile ${selected.length} Entries</button></div>
+      </form>
+    </div>`;
 }
 
 function reconciliationPage() {
@@ -1015,7 +1274,7 @@ function reconciliationPage() {
           ${renderItemThumbnail(item)}
           <div>
             <h2>${d.hasExistingInvoice ? "Invoice & Audit:" : "Reconcile:"} ${esc(item.description)}</h2>
-            <p>${esc(item.category)} · ${esc(item.subcategory)} · Current Stock: <strong>${item.quantity} ${esc(item.unit)}</strong>${item.packDimension ? ` · ${esc(item.packDimension)}` : ""}</p>
+            <p>Intake Date: ${esc((item.enteredAt || item.entered_at || "").slice(0,10) || "—")} · ${esc(item.category)} · ${esc(item.subcategory)} · Current Stock: <strong>${item.quantity} ${esc(item.unit)}</strong>${item.packDimension ? ` · ${esc(item.packDimension)}` : ""}</p>
           </div>
         </div>
         <button type="button" class="button secondary" data-page="selection">← Back to Queue</button>
@@ -1027,6 +1286,8 @@ function reconciliationPage() {
           <div class="field">
             <label>Invoice Date *</label>
             <input id="inv-date" type="date" value="${esc(d.invoiceDate)}" required>
+            <label style="margin-top:8px">Reconciliation Date *</label>
+            <input id="rec-date" type="date" value="${esc(d.reconciliationDate||todayDate())}" required>
           </div>
           <div class="field">
             <label>Invoice Number *</label>
@@ -1198,6 +1459,70 @@ function reconciliationPage() {
   `;
 }
 
+function adminCategoriesPanel() {
+  if (!isAdminUser()) return "";
+  const categories = state.categories || [];
+  return `
+    <div class="panel" style="margin-bottom:16px">
+      <div class="detail-header" style="margin-bottom:12px">
+        <div>
+          <h3>Admin Panel · Categories</h3>
+          <p style="font-size:12px;color:var(--muted)">Manage the live category and subcategory master data.</p>
+        </div>
+        <span class="badge reconciled">Admin only</span>
+      </div>
+      <form id="create-category-form" class="form-grid" style="margin-bottom:16px">
+        <div class="field">
+          <label>New category name *</label>
+          <input name="categoryName" maxlength="80" required placeholder="e.g. Front Office Supplies" />
+        </div>
+        <div class="field">
+          <label>Description</label>
+          <input name="categoryDescription" maxlength="500" placeholder="Optional description" />
+        </div>
+        <div class="field full" style="display:flex;justify-content:flex-end">
+          <button type="submit" class="button primary">＋ Add Category</button>
+        </div>
+      </form>
+      <div style="display:grid;gap:12px">
+        ${categories.length ? categories.map((category) => `
+          <section class="category-admin-card" style="border:1px solid var(--line);border-radius:12px;padding:14px;background:#fbfdfc">
+            <form data-category-update-form="${esc(category.id)}" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;align-items:end">
+              <div class="field">
+                <label>Category name</label>
+                <input name="categoryName" maxlength="80" required value="${esc(category.name)}" />
+              </div>
+              <div class="field">
+                <label>Description</label>
+                <input name="categoryDescription" maxlength="500" value="${esc(category.description || "")}" />
+              </div>
+              <div style="display:flex;gap:7px;flex-wrap:wrap">
+                <button type="submit" class="button secondary">Save Category</button>
+                <button type="button" class="button danger" data-delete-category="${esc(category.id)}" data-category-label="${esc(category.name)}">Delete</button>
+              </div>
+            </form>
+            <div style="margin:13px 0 8px;font-size:12px;font-weight:700;color:var(--muted)">SUBCATEGORIES · ${category.subcategories.length}</div>
+            <form data-subcategory-create-form="${esc(category.name)}" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+              <input name="subcategoryName" maxlength="100" required placeholder="New subcategory name" style="flex:1;min-width:180px" />
+              <button type="submit" class="button secondary">＋ Add</button>
+            </form>
+            <div style="display:grid;gap:7px">
+              ${category.subcategories.map((subcategory) => `
+                <form data-subcategory-update-form="${esc(subcategory.id)}" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <input name="subcategoryName" maxlength="100" required value="${esc(subcategory.name)}" style="flex:1;min-width:160px" />
+                  <button type="submit" class="button secondary" style="min-height:36px;padding:7px 10px">Save</button>
+                  <button type="button" class="button danger" style="min-height:36px;padding:7px 10px" data-delete-subcategory="${esc(subcategory.id)}" data-subcategory-label="${esc(subcategory.name)}">Delete</button>
+                </form>
+              `).join("")}
+            </div>
+          </section>
+        `).join("") : '<div class="empty">No categories exist yet. Add your first category above.</div>'}
+      </div>
+      <p style="margin-top:12px;font-size:11.5px;color:var(--muted)">Deletion is blocked when inventory items or team assignments still reference a category or subcategory. All changes are audited.</p>
+    </div>
+  `;
+}
+
 function accountPage() {
   const isAdmin = isAdminUser();
   const roleLabel = isAdmin
@@ -1254,6 +1579,10 @@ function accountPage() {
       `).join("")}
     </div>
 
+    ${isAdmin ? adminCategoriesPanel() : ""}
+    ${isAdmin ? `<div class="panel" style="margin-bottom:16px"><h3 style="margin-bottom:10px">Package Types (Admin Only)</h3>
+      ${state.packageTypes.map(p=>`<div class="movement-row"><strong>${esc(p.name)}</strong><div style="display:flex;gap:6px"><button class="button secondary" data-package-edit="${p.id}">Rename</button><button class="button danger" data-package-disable="${p.id}">Deactivate</button></div></div>`).join("")}
+      <form id="create-package-type-form" style="display:flex;gap:8px;margin-top:12px"><input name="name" placeholder="New package type" required maxlength="80"><button class="button primary" type="submit">Add</button></form></div>` : ""}
     ${isAdmin ? `
       <div class="panel">
         <h3 style="margin-bottom:12px">Team Accounts (Admin Only)</h3>
@@ -1491,6 +1820,7 @@ async function openReconciliationForItem(itemId) {
         hasExistingInvoice: true,
         invoiceNumber: inv.invoiceNumber || inv.invoice_number || "",
         invoiceDate: inv.invoiceDate || inv.invoice_date || todayDate(),
+        reconciliationDate: (item.reconciledAt || item.reconciled_at || todayDate()).slice(0,10),
         supplier: inv.supplier || "",
         purchaseMethod: inv.purchaseMethod || inv.purchase_method || "Direct Supplier",
         unitPrice: inv.unitPrice ?? inv.unit_price ?? "",
@@ -1514,6 +1844,7 @@ async function openReconciliationForItem(itemId) {
         hasExistingInvoice: false,
         invoiceNumber: "",
         invoiceDate: todayDate(),
+        reconciliationDate: todayDate(),
         supplier: "",
         purchaseMethod: "Direct Supplier",
         unitPrice: "",
@@ -1673,6 +2004,9 @@ function bindEvents() {
     }
   });
 
+  document.querySelector("#create-package-type-form")?.addEventListener("submit",async e=>{e.preventDefault();try{const name=new FormData(e.target).get("name");await api("/package-types",{method:"POST",body:JSON.stringify({name})});await refreshAppData();render();showToast("Package type added");}catch(err){showError(err);}});
+  document.querySelectorAll("[data-package-edit]").forEach(btn=>btn.addEventListener("click",async()=>{const p=state.packageTypes.find(x=>String(x.id)===String(btn.dataset.packageEdit));const name=window.prompt("Rename package type",p?.name||"");if(!name?.trim())return;try{await api(`/package-types/${btn.dataset.packageEdit}`,{method:"PATCH",body:JSON.stringify({name:name.trim()})});await refreshAppData();render();}catch(err){showError(err);}}));
+  document.querySelectorAll("[data-package-disable]").forEach(btn=>btn.addEventListener("click",async()=>{if(!window.confirm("Deactivate this package type? Historical records will be preserved."))return;try{await api(`/package-types/${btn.dataset.packageDisable}`,{method:"DELETE"});await refreshAppData();render();}catch(err){showError(err);}}));
   document.querySelector("#create-user-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -1694,6 +2028,93 @@ function bindEvents() {
     }
   });
 
+  // Admin category and subcategory master-data actions
+  document.querySelector("#create-category-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const name = form.querySelector('[name="categoryName"]').value.trim();
+    const description = form.querySelector('[name="categoryDescription"]').value.trim();
+    try {
+      await api("/categories", { method: "POST", body: JSON.stringify({ name, description: description || null }) });
+      await refreshAppData();
+      render();
+      showToast(`Created category "${name}"`);
+    } catch (err) { showError(err); }
+  });
+
+  document.querySelectorAll("[data-category-update-form]").forEach((form) => {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const id = form.dataset.categoryUpdateForm;
+      const name = form.querySelector('[name="categoryName"]').value.trim();
+      const description = form.querySelector('[name="categoryDescription"]').value.trim();
+      try {
+        await api(`/categories/${encodeURIComponent(id)}`, {
+          method: "PATCH", body: JSON.stringify({ name, description: description || null })
+        });
+        await refreshAppData();
+        render();
+        showToast(`Updated category "${name}"`);
+      } catch (err) { showError(err); }
+    });
+  });
+
+  document.querySelectorAll("[data-delete-category]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const id = button.dataset.deleteCategory;
+      const label = button.dataset.categoryLabel || "this category";
+      if (!window.confirm(`Delete "${label}"? This is allowed only when no inventory items or team assignments use it.`)) return;
+      try {
+        await api(`/categories/${encodeURIComponent(id)}`, { method: "DELETE" });
+        await refreshAppData();
+        render();
+        showToast(`Deleted category "${label}"`);
+      } catch (err) { showError(err); }
+    });
+  });
+
+  document.querySelectorAll("[data-subcategory-create-form]").forEach((form) => {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const category = form.dataset.subcategoryCreateForm;
+      const subcategory = form.querySelector('[name="subcategoryName"]').value.trim();
+      try {
+        await api("/subcategories", { method: "POST", body: JSON.stringify({ category, subcategory }) });
+        await refreshAppData();
+        render();
+        showToast(`Added "${subcategory}" to ${category}`);
+      } catch (err) { showError(err); }
+    });
+  });
+
+  document.querySelectorAll("[data-subcategory-update-form]").forEach((form) => {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const id = form.dataset.subcategoryUpdateForm;
+      const name = form.querySelector('[name="subcategoryName"]').value.trim();
+      try {
+        await api(`/subcategories/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ name }) });
+        await refreshAppData();
+        render();
+        showToast(`Updated subcategory "${name}"`);
+      } catch (err) { showError(err); }
+    });
+  });
+
+  document.querySelectorAll("[data-delete-subcategory]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const id = button.dataset.deleteSubcategory;
+      const label = button.dataset.subcategoryLabel || "this subcategory";
+      if (!window.confirm(`Delete subcategory "${label}"? This is allowed only when no inventory items use it.`)) return;
+      try {
+        await api(`/subcategories/${encodeURIComponent(id)}`, { method: "DELETE" });
+        await refreshAppData();
+        render();
+        showToast(`Deleted subcategory "${label}"`);
+      } catch (err) { showError(err); }
+    });
+  });
+
   // Navigation
   document.querySelectorAll("[data-page]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1703,12 +2124,198 @@ function bindEvents() {
     });
   });
 
-  document.querySelectorAll("[data-reconcile]").forEach((btn) => {
-    btn.addEventListener("click", () => openReconciliationForItem(btn.dataset.reconcile));
+  document.querySelectorAll("[data-queue-tab]").forEach(btn=>btn.addEventListener("click",()=>{
+    state.queueTab=btn.dataset.queueTab;state.selectedItemIds=[];render();
+  }));
+  document.querySelectorAll("[data-bulk-mode]").forEach(btn=>btn.addEventListener("click",()=>{
+    state.page=btn.dataset.bulkMode==="invoice"?"invoice-intake":"running-intake";render();
+  }));
+  document.querySelector("#invoice-bill-image")?.addEventListener("change",async e=>{
+    const file=e.target.files?.[0];
+    if(!file)return;
+    if(!file.type.startsWith("image/")){showToast("Please choose an image file.");e.target.value="";return;}
+    if(file.size>5*1024*1024){showToast("Bill image must be 5 MB or smaller.");e.target.value="";return;}
+    state.invoiceBillImage=await new Promise((resolve,reject)=>{
+      const reader=new FileReader();reader.onload=()=>resolve(String(reader.result));reader.onerror=reject;reader.readAsDataURL(file);
+    });
+    render();
+  });
+  document.querySelector("#remove-invoice-bill")?.addEventListener("click",()=>{state.invoiceBillImage=null;render();});
+  document.querySelector("#invoice-intake-form")?.addEventListener("submit",async e=>{
+    e.preventDefault();
+    if(!state.invoiceBillImage){showToast("Upload the bill image before saving.");return;}
+    const form=e.target;if(form.dataset.submitting==="true")return;form.dataset.submitting="true";
+    const button=form.querySelector('button[type="submit"]');if(button)button.disabled=true;
+    const data=Object.fromEntries(new FormData(form));
+    try{
+      await api("/invoice-intakes",{method:"POST",idempotencyKey:createIdempotencyKey(),body:JSON.stringify({
+        intakeDate:data.intakeDate,supplierName:data.supplierName?.trim()||null,billImage:state.invoiceBillImage
+      })});
+      state.invoiceBillImage=null;state.page="selection";state.queueTab="invoices";
+      await refreshAppData();render();showToast("Invoice added to the reconciliation queue.");
+    }catch(err){showError(err);}
+    finally{form.dataset.submitting="false";if(button)button.disabled=false;}
+  });
+  document.querySelectorAll("[data-reconcile-invoice-intake]").forEach(btn=>btn.addEventListener("click",async()=>{
+    try{
+      const row=await api("/invoice-intakes/"+encodeURIComponent(btn.dataset.reconcileInvoiceIntake));
+      state.selectedInvoiceIntake=row;state.invoiceIntakeDraft=null;state.invoiceIntakePayments=[];
+      state.page="invoice-reconciliation";render();
+    }catch(err){showError(err);}
+  }));
+  const invoiceRecForm=document.querySelector("#invoice-intake-reconcile-form");
+  if(invoiceRecForm){
+    const sync=()=>{
+      const d=state.invoiceIntakeDraft;if(!d)return;
+      const fd=new FormData(invoiceRecForm);
+      for(const key of ["supplierName","invoiceNumber","invoiceDate","purchaseMethod","notes"])if(fd.has(key))d[key]=fd.get(key);
+      for(const key of ["subtotal","discount","taxAmount","otherCharges"])if(fd.has(key))d[key]=Number(fd.get(key)||0);
+      document.querySelectorAll("[data-invoice-pay-field]").forEach(el=>{
+        const i=Number(el.dataset.idx),key=el.dataset.invoicePayField;
+        if(state.invoiceIntakePayments[i])state.invoiceIntakePayments[i][key]=key==="amount"?Number(el.value||0):el.value;
+      });
+      const totals=invoiceIntakeTotals();
+      const ids={"#invoice-intake-total":money(totals.total),"#invoice-intake-paid":money(totals.paid),"#invoice-intake-outstanding":money(totals.outstanding)};
+      Object.entries(ids).forEach(([sel,val])=>{const el=document.querySelector(sel);if(el)el.textContent=val;});
+    };
+    invoiceRecForm.querySelectorAll("input,select,textarea").forEach(el=>{el.addEventListener("input",sync);el.addEventListener("change",sync);});
+    document.querySelector("#invoice-intake-add-payment")?.addEventListener("click",()=>{
+      sync();const totals=invoiceIntakeTotals();
+      state.invoiceIntakePayments.push({paymentDate:todayDate(),paymentMethod:"UPI",paymentSource:"Business Bank A/c",amount:Math.max(0,totals.outstanding),transactionReference:""});
+      render();
+    });
+    document.querySelectorAll("[data-invoice-pay-field]").forEach(el=>{el.addEventListener("input",sync);el.addEventListener("change",sync);});
+    document.querySelectorAll("[data-invoice-intake-remove-payment]").forEach(btn=>btn.addEventListener("click",()=>{
+      sync();state.invoiceIntakePayments.splice(Number(btn.dataset.invoiceIntakeRemovePayment),1);render();
+    }));
+    invoiceRecForm.addEventListener("submit",async e=>{
+      e.preventDefault();if(e.target.dataset.submitting==="true")return;sync();
+      const d=state.invoiceIntakeDraft,totals=invoiceIntakeTotals();
+      if(totals.paid>totals.total+0.01){showToast("Total payments cannot exceed the invoice amount.");return;}
+      e.target.dataset.submitting="true";const submit=e.target.querySelector('button[type="submit"]');if(submit)submit.disabled=true;
+      try{
+        await api("/invoice-intakes/"+encodeURIComponent(d.id)+"/reconcile",{method:"PUT",idempotencyKey:createIdempotencyKey(),body:JSON.stringify({
+          supplierName:String(d.supplierName||"").trim()||null,
+          invoiceNumber:d.invoiceNumber,invoiceDate:d.invoiceDate,purchaseMethod:d.purchaseMethod,
+          subtotal:totals.subtotal,discount:Number(d.discount||0),taxAmount:Number(d.taxAmount||0),
+          otherCharges:Number(d.otherCharges||0),totalAmount:totals.total,
+          payments:state.invoiceIntakePayments.map(p=>({...p,amount:Number(p.amount)})),notes:d.notes||null
+        })});
+        await refreshAppData();state.selectedInvoiceIntake=null;state.invoiceIntakeDraft=null;state.invoiceIntakePayments=[];
+        state.page="selection";state.queueTab="invoices";render();showToast("Invoice reconciliation saved.");
+      }catch(err){showError(err);}
+      finally{e.target.dataset.submitting="false";if(submit)submit.disabled=false;}
+    });
+  }
+
+  document.querySelectorAll("[data-reconcile]").forEach((btn) => btn.addEventListener("click", () => openReconciliationForItem(btn.dataset.reconcile)));
+  document.querySelectorAll("[data-select-item]").forEach(el => el.addEventListener("change", () => {
+    const id=el.dataset.selectItem; state.selectedItemIds=el.checked?[...new Set([...state.selectedItemIds,id])]:state.selectedItemIds.filter(x=>x!==id); render();
+  }));
+  document.querySelector("[data-select-all]")?.addEventListener("change",e=>{
+    const q=(state.searchQuery||"").toLowerCase();
+    const ids=visibleItems().filter(item=>item.status==="pending"&&(!q||[item.description,item.category,item.subcategory,item.location,item.notes].some(v=>String(v||"").toLowerCase().includes(q)))).map(item=>item.id);
+    state.selectedItemIds=e.target.checked?[...new Set([...state.selectedItemIds,...ids])]:state.selectedItemIds.filter(id=>!ids.includes(id));render();
+  });
+  document.querySelectorAll("[data-batch-action]").forEach(btn=>btn.addEventListener("click",async()=>{
+    const action=btn.dataset.batchAction;
+    if(action==="count"){showToast(`${state.selectedItemIds.length} entries selected`);return;}
+    if(action==="clear"){state.selectedItemIds=[];render();return;}
+    const ids=state.selectedItemIds.filter(id=>state.items.some(item=>item.id===id&&item.status==="pending"));
+    if(!ids.length){state.selectedItemIds=[];render();return;}
+    if(action==="single-invoice"){state.page="batch-invoice";render();return;}
+    state.batchQueue=ids.slice();const first=state.batchQueue.shift();if(first)await openReconciliationForItem(first);
+  }));
+  const batchForm=document.querySelector("#batch-invoice-form");
+  if(batchForm){
+    const syncAndUpdate=()=>{syncBatchInvoiceDraftFromDom();updateBatchInvoiceSummaryDom();};
+    batchForm.querySelectorAll("input,select,textarea").forEach(el=>{
+      el.addEventListener("input",syncAndUpdate);
+      el.addEventListener("change",syncAndUpdate);
+    });
+    document.querySelector("#batch-add-payment-btn")?.addEventListener("click",()=>{
+      syncBatchInvoiceDraftFromDom();
+      const {outstanding}=computeBatchInvoiceTotals();
+      state.batchPayments.push({
+        paymentDate:todayDate(),
+        paymentMethod:state.batchPayments.length?"Cash":"UPI",
+        paymentSource:state.batchPayments.length?"Petty Cash":"Business Bank A/c",
+        amount:outstanding>0?outstanding:0,
+        transactionReference:""
+      });
+      render();
+    });
+    document.querySelectorAll("[data-batch-pay-field]").forEach(el=>{
+      const update=()=>{syncBatchInvoiceDraftFromDom();updateBatchInvoiceSummaryDom();};
+      el.addEventListener("input",update);
+      el.addEventListener("change",update);
+    });
+    document.querySelectorAll("[data-batch-remove-payment]").forEach(btn=>{
+      btn.addEventListener("click",()=>{
+        syncBatchInvoiceDraftFromDom();
+        state.batchPayments.splice(Number(btn.dataset.batchRemovePayment),1);
+        render();
+      });
+    });
+  }
+
+  batchForm?.addEventListener("submit",async e=>{
+    e.preventDefault();
+    const form=e.target;
+    if(form.dataset.submitting==="true")return;
+    syncBatchInvoiceDraftFromDom();
+    const draft=state.batchInvoiceDraft;
+    const selected=state.items.filter(item=>draft?.selectedIds.includes(item.id)&&item.status==="pending");
+    if(!draft||!selected.length){showToast("The selected queue entries are no longer available.");return;}
+    form.dataset.submitting="true";
+    const submit=form.querySelector('button[type="submit"]');if(submit)submit.disabled=true;
+    try{
+      const subtotal=round2(draft.lines.reduce((sum,line)=>sum+Number(line.invoiceQuantity||0)*Number(line.unitPrice||0),0));
+      const discount=round2(draft.discount),taxAmount=round2(draft.taxAmount),otherCharges=round2(draft.otherCharges);
+      const totalAmount=round2(subtotal-discount+taxAmount+otherCharges);
+      if(totalAmount<0)throw new Error("Discount cannot exceed the invoice charges.");
+      const payments=state.batchPayments.map(p=>({
+        paymentDate:p.paymentDate,
+        paymentMethod:p.paymentMethod,
+        paymentSource:String(p.paymentSource||"").trim(),
+        amount:Number(p.amount),
+        transactionReference:p.transactionReference?String(p.transactionReference).trim():null
+      }));
+      const lines=selected.map(item=>{
+        const line=draft.lines.find(x=>x.inventoryItemId===item.id);
+        if(!line)throw new Error("A selected item is missing its invoice line.");
+        return {
+          inventoryItemId:item.id,
+          invoicedQuantity:Number(line.invoiceQuantity),
+          receivedQuantity:Number(line.verifiedQuantity),
+          unit:item.unit,
+          unitPrice:Number(line.unitPrice),
+          verificationStatus:Math.abs(Number(line.verifiedQuantity)-Number(line.invoiceQuantity))<0.0001?"verified":"discrepancy"
+        };
+      });
+      await api("/invoices",{
+        method:"POST",
+        idempotencyKey:createIdempotencyKey(),
+        body:JSON.stringify({
+          invoiceNumber:String(draft.invoiceNumber||"").trim(),
+          invoiceDate:draft.invoiceDate,
+          reconciliationDate:draft.reconciliationDate || todayDate(),
+          supplier:String(draft.supplier||"").trim(),
+          purchaseMethod:draft.purchaseMethod,
+          subtotal,discount,taxAmount,otherCharges,totalAmount,
+          notes:draft.notes?String(draft.notes).trim():null,
+          lines,payments,finalizeItems:true
+        })
+      });
+      await refreshAppData();
+      state.selectedItemIds=[];state.batchQueue=[];state.batchInvoiceDraft=null;state.batchPayments=[];state.page="selection";render();
+      showToast("Shared invoice, payments and reconciliation saved");
+    }catch(err){showError(err);}
+    finally{form.dataset.submitting="false";if(submit)submit.disabled=false;}
   });
 
   // Intake bindings
-  ["#intake-date", "#intake-desc", "#intake-qty-input", "#intake-unit", "#intake-location", "#intake-pack", "#intake-notes", "#intake-subcategory-select"].forEach((sel) => {
+  ["#intake-date", "#intake-desc", "#intake-qty-input", "#intake-unit", "#intake-location", "#intake-number-units", "#intake-package-type", "#intake-notes", "#intake-subcategory-select"].forEach((sel) => {
     document.querySelector(sel)?.addEventListener("input", syncIntakeDraftFromDom);
     document.querySelector(sel)?.addEventListener("change", syncIntakeDraftFromDom);
   });
@@ -1883,7 +2490,8 @@ function bindEvents() {
       quantity: Number(data.quantity),
       unit: data.unit,
       location: data.location,
-      packDimension: data.pack ? data.pack.trim() : null,
+      numberOfUnits: Number(data.numberOfUnits),
+      packageTypeId: Number(data.packageTypeId),
       enteredAt: data.entered,
       image: state.intakeImage || null,
       notes: data.notes ? data.notes.trim() : null
@@ -2009,6 +2617,7 @@ function bindEvents() {
       const payload = {
         invoiceNumber: String(d.invoiceNumber || "").trim(),
         invoiceDate: d.invoiceDate,
+        reconciliationDate: document.querySelector("#rec-date")?.value || d.reconciliationDate || todayDate(),
         supplier: String(d.supplier || "").trim(),
         purchaseMethod: d.purchaseMethod,
         unitPrice: d.unitPrice === "" || d.unitPrice === null ? null : Number(d.unitPrice),
@@ -2040,10 +2649,18 @@ function bindEvents() {
           idempotencyKey
         });
         await refreshAppData();
+        const completedId = state.selectedItem?.id;
         state.selectedDetail = null;
         state.reconcileDraft = null;
-        state.page = "selection";
-        render();
+        state.selectedItemIds = state.selectedItemIds.filter(id => id !== completedId);
+        if (state.batchQueue.length) {
+          const nextId = state.batchQueue.shift();
+          await openReconciliationForItem(nextId);
+        } else {
+          state.batchQueue = [];
+          state.page = "selection";
+          render();
+        }
         showToast(res.status === "reconciled" ? "Reconciliation completed" : "Invoice saved as pending");
       } catch (err) {
         if (err.isNetworkError) {
@@ -2136,11 +2753,21 @@ async function bootstrapAuthState() {
 }
 
 if (typeof window !== "undefined") {
-  window.addEventListener("online", () => {
-    if (state.authToken && state.syncQueue.length > 0) {
-      flushSyncQueue().catch(() => {});
+  const resumeSync = () => {
+    if (document.visibilityState === "hidden") return;
+    if (state.authToken && state.user?.id) {
+      refreshAppData()
+        .then(() => {
+          if (state.syncQueue.length > 0) return flushSyncQueue();
+          render();
+        })
+        .catch(() => {});
     }
-  });
+  };
+  window.addEventListener("online", resumeSync);
+  window.addEventListener("focus", resumeSync);
+  window.addEventListener("pageshow", resumeSync);
+  document.addEventListener("visibilitychange", resumeSync);
 }
 
 bootstrapAuthState();

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { canAccessCategory, isBusinessWideRole } from "../auth.js";
-import { ForbiddenError, NotFoundError, ValidationError } from "../errors.js";
+import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "../errors.js";
 import { round2 } from "../utils/math.js";
 import { MOVEMENT_TYPES } from "./stockMovementService.js";
 
@@ -132,6 +132,11 @@ export function createInventoryService(repos, stockMovementService, mediaStorage
 
     const id = `ITM-${randomUUID().slice(0, 8).toUpperCase()}`;
     const packDimension = data.packDimension || data.pack || null;
+    const availablePackageTypes = await repos.packageTypes.list({ activeOnly: true });
+    const packageType = data.packageTypeId ? await repos.packageTypes.findActiveById(data.packageTypeId) : availablePackageTypes.find((entry) => entry.name.toLowerCase() === "loose") || availablePackageTypes[0];
+    if (!packageType) throw new ValidationError("No active package type is configured");
+    const numberOfUnits = Number(data.numberOfUnits ?? 1);
+    if (!Number.isInteger(numberOfUnits) || numberOfUnits <= 0) throw new ValidationError("Number of Units must be a positive whole number");
     const storedImage = mediaStorage
       ? await mediaStorage.persistItemImage(data.image || null, id)
       : (data.image || null);
@@ -146,6 +151,9 @@ export function createInventoryService(repos, stockMovementService, mediaStorage
         unit: data.unit,
         location: data.location,
         packDimension,
+        numberOfUnits,
+        packageTypeId: packageType.id,
+        packageTypeName: packageType.name,
         status: "pending",
         image: storedImage,
         notes: data.notes || null,
@@ -179,10 +187,6 @@ export function createInventoryService(repos, stockMovementService, mediaStorage
     if (!canAccessCategory(user, existingPreCheck.category)) {
       throw new ForbiddenError("Access denied for this item's category");
     }
-    if (updates.image !== undefined && mediaStorage) {
-      nextImage = await mediaStorage.persistItemImage(updates.image, itemId);
-    }
-
     const updated = await repos.transactionManager.runInTransaction(async () => {
       const existing = await repos.inventory.findById(itemId);
       if (!existing) {
@@ -191,10 +195,17 @@ export function createInventoryService(repos, stockMovementService, mediaStorage
       if (!canAccessCategory(user, existing.category)) {
         throw new ForbiddenError("Access denied for this item's category");
       }
-
       const nextCategory = updates.category ?? existing.category;
       if (!canAccessCategory(user, nextCategory)) {
         throw new ForbiddenError(`Access denied for category '${nextCategory}'`);
+      }
+      if (existing.status === "finalized" || existing.status === "reconciled") {
+        throw new ConflictError(
+          "This intake has been finalized and its original item details cannot be edited. Record a separate stock adjustment with a reason if a quantity correction is needed."
+        );
+      }
+      if (updates.image !== undefined && mediaStorage) {
+        nextImage = await mediaStorage.persistItemImage(updates.image, itemId);
       }
       if (!(await repos.categories.exists(nextCategory))) {
         throw new ValidationError(`Unknown category: ${nextCategory}`);

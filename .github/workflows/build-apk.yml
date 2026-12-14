@@ -1,16 +1,22 @@
-name: Build Android APK
+name: Build Stockwise Android APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, deploy-readiness ]
+    tags: [ "v*" ]
   pull_request:
-    branches: [ main, master ]
+    branches: [ main, master, deploy-readiness ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-android:
     name: Build Capacitor Android APK
     runs-on: ubuntu-latest
+    env:
+      VITE_STOCKWISE_API_BASE: https://stockwise-api-li1n.onrender.com
 
     steps:
       - name: Checkout Code
@@ -19,7 +25,7 @@ jobs:
       - name: Set up Java JDK 21
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '21'
 
       - name: Set up Node.js 22
@@ -28,33 +34,83 @@ jobs:
           node-version: '22'
 
       - name: Install Dependencies
-        run: npm ci || npm install
+        run: npm install --no-audit --no-fund
 
       - name: Run API Integration Tests
         run: npm test
 
-      - name: Build Web Application Bundle
+      - name: Build Shared Web Application
         run: npm run build
 
       - name: Sync Capacitor Android Web Assets
         run: |
-          if [ -d "mobile/android" ]; then
-            cd mobile && npm install && npx @capacitor/cli sync android
-          else
-            echo "Capacitor configuration ready for Android project initialization"
-          fi
+          test -d "mobile/android" || { echo "Android project is missing."; exit 1; }
+          cd mobile
+          npm install --no-audit --no-fund
+          npx @capacitor/cli sync android
 
-      - name: Build Android Debug APK
+      - name: Set APK version from release tag
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          if [ -d "mobile/android" ]; then
-            cd mobile/android && chmod +x gradlew && ./gradlew assembleDebug
-          else
-            echo "Android project directory present - ready for gradlew assembleDebug"
-          fi
+          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION_CODE="${GITHUB_RUN_NUMBER}"
+          sed -i "s/versionCode 1/versionCode ${VERSION_CODE}/" mobile/android/app/build.gradle
+          sed -i "s/versionName \"1.0\"/versionName \"${VERSION}\"/" mobile/android/app/build.gradle
 
-      - name: Upload Android APK Artifact
+      - name: Prepare Android release signing
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          test -n "$ANDROID_KEYSTORE_BASE64" || { echo "::error::Missing ANDROID_KEYSTORE_BASE64 repository secret."; exit 1; }
+          test -n "$ANDROID_KEYSTORE_PASSWORD" || { echo "::error::Missing ANDROID_KEYSTORE_PASSWORD repository secret."; exit 1; }
+          test -n "$ANDROID_KEY_ALIAS" || { echo "::error::Missing ANDROID_KEY_ALIAS repository secret."; exit 1; }
+          test -n "$ANDROID_KEY_PASSWORD" || { echo "::error::Missing ANDROID_KEY_PASSWORD repository secret."; exit 1; }
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > mobile/android/app/stockwise-release.keystore
+          test -s mobile/android/app/stockwise-release.keystore
+
+      - name: Build Android APK
+        id: apk
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/mobile/android/app/stockwise-release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cd mobile/android
+          chmod +x gradlew
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ./gradlew assembleRelease
+            APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          else
+            ./gradlew assembleDebug
+            APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          test -f "$APK_PATH"
+          mkdir -p ../../dist-apk
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            APK_NAME="Stockwise-${GITHUB_REF_NAME}.apk"
+          else
+            APK_NAME="Stockwise-build-${GITHUB_RUN_NUMBER}.apk"
+          fi
+          cp "$APK_PATH" "../../dist-apk/$APK_NAME"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: stockwise-debug-apk
-          path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: ignore
+          name: stockwise-${{ github.run_number }}-android-apk
+          path: dist-apk/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Stockwise ${{ github.ref_name }}
+          generate_release_notes: true
+          files: dist-apk/*.apk
