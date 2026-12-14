@@ -265,7 +265,7 @@ const itemSchema = z.object({
   location: z.string().trim().min(1).max(100),
   packDimension: z.string().trim().max(120).optional().nullable(),
   pack: z.string().trim().max(120).optional().nullable(),
-  numberOfUnits: z.number().finite().positive().default(1),
+  numberOfUnits: z.number().int().positive().default(1),
   packageTypeId: z.number().int().positive().optional(),
   enteredAt: z.string().date(),
   createdBy: z.string().trim().min(1).max(100).optional(),
