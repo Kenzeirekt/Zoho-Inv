@@ -767,7 +767,7 @@ function mobileItemRow(item) {
           <span style="font-size:11px;color:var(--muted);font-weight:600">Stock:</span>
           <strong style="font-size:14px;color:var(--ink);font-variant-numeric:tabular-nums">${item.quantity} ${esc(item.unit)}</strong>
         </div>
-        <button type="button" class="button ${item.status === "pending" ? "primary" : "secondary"}" style="min-height:36px;padding:5px 12px;font-size:12px" data-reconcile="${esc(item.id)}" ${item.status === "finalized" ? "disabled" : ""}>
+        <button type="button" class="button ${item.status === "pending" ? "primary" : "secondary"}" style="min-height:36px;padding:5px 12px;font-size:12px" data-reconcile="${esc(item.id)}" ${item.status !== "pending" ? "disabled" : ""}>
           ${item.status === "pending" ? "Reconcile →" : "Finalized"}
         </button>
       </div>
@@ -1004,7 +1004,7 @@ function selectionPage() {
     <div class="panel" style="padding:15px">
       <div class="filters" style="margin-bottom:14px">
         <input class="search" id="item-search" placeholder="Search items, subcategory, location, notes..." value="${esc(state.searchQuery)}">
-        <select id="status-filter" style="width:auto;min-width:140px"><option value="all" ${state.statusFilter==="all"?"selected":""}>All Statuses</option><option value="pending" ${state.statusFilter==="pending"?"selected":""}>Pending Only</option><option value="finalized" ${state.statusFilter==="finalized"?"selected":""}>Finalized Only</option></select>
+        <select id="status-filter" style="width:auto;min-width:140px"><option value="all" ${state.statusFilter==="all"?"selected":""}>All Statuses</option><option value="pending" ${state.statusFilter==="pending"?"selected":""}>Pending Only</option><option value="reconciled" ${state.statusFilter==="reconciled"?"selected":""}>Reconciled Only</option></select>
       </div>
       ${hasBusinessWideAccess() ? `
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;padding:10px;background:#f5f8f7;border:1px solid var(--line);border-radius:10px">
