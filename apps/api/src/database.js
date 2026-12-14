@@ -1048,8 +1048,7 @@ export const MIGRATIONS = [
       const names = ["Sealed plastic", "Tin / Bulk tin", "Bosta / Jute bag", "Loose", "Bottle / Jug", "Packaged box", "Plastic box", "Bucket", "Plastic container"];
       const insert = targetDb.prepare("INSERT OR IGNORE INTO package_types (name) VALUES (?)");
       for (const name of names) insert.run(name);
-      const loose = targetDb.prepare("SELECT id, name FROM package_types WHERE lower(name) = lower('Loose')").get();
-      targetDb.prepare("UPDATE inventory_items SET package_type_id = COALESCE(package_type_id, ?), package_type_name_snapshot = COALESCE(package_type_name_snapshot, ?)").run(loose.id, loose.name);
+      // Existing rows keep legacy pack_dimension values; no package type is inferred.
     }
   }
 ];
