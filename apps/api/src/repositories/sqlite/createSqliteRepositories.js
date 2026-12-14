@@ -335,16 +335,105 @@ export function createSqliteRepositories(db) {
 
   const categories = {
     async exists(name) {
-      return runSerialized(() => Boolean(db.prepare("SELECT name FROM categories WHERE name = ?").get(name)));
+      return runSerialized(() => Boolean(db.prepare("SELECT name FROM categories WHERE lower(trim(name)) = lower(trim(?))").get(String(name || "").trim())));
+    },
+    async listCategories() {
+      return runSerialized(() => {
+        const rows = db.prepare(`
+          SELECT c.name AS category_name, c.description, c.created_at,
+            sc.id AS subcategory_id, sc.name AS subcategory_name
+          FROM categories c
+          LEFT JOIN subcategories sc ON sc.category_name = c.name
+          ORDER BY c.rowid ASC, sc.rowid ASC
+        `).all();
+        const map = new Map();
+        for (const row of rows) {
+          if (!map.has(row.category_name)) map.set(row.category_name, {
+            id: row.category_name, name: row.category_name, description: row.description ?? null,
+            createdAt: row.created_at, subcategories: []
+          });
+          if (row.subcategory_id) map.get(row.category_name).subcategories.push({
+            id: row.subcategory_id, name: row.subcategory_name
+          });
+        }
+        return [...map.values()];
+      });
+    },
+    async createCategory({ name, description = null }) {
+      return runSerialized(() => {
+        const cleanName = String(name || "").trim();
+        try {
+          db.prepare("INSERT INTO categories (name, description) VALUES (?, ?)").run(cleanName, description || null);
+        } catch (error) {
+          if (String(error.message || "").includes("UNIQUE")) throw new ConflictError(`Category '${cleanName}' already exists`);
+          throw error;
+        }
+        return { id: cleanName, name: cleanName, description: description || null, subcategories: [] };
+      });
+    },
+    async updateCategory(id, fields) {
+      return transactionManager.runInTransaction(async () => runSerialized(() => {
+        const oldName = String(id);
+        const existing = db.prepare("SELECT name, description FROM categories WHERE name = ?").get(oldName);
+        if (!existing) return null;
+        const nextName = fields.name !== undefined ? String(fields.name).trim() : oldName;
+        const nextDescription = fields.description !== undefined ? fields.description : existing.description;
+        if (nextName !== oldName) {
+          const duplicate = db.prepare("SELECT name FROM categories WHERE lower(trim(name)) = lower(trim(?))").get(nextName);
+          if (duplicate) throw new ConflictError(`Category '${nextName}' already exists`);
+          db.prepare("INSERT INTO categories (name, description) VALUES (?, ?)").run(nextName, nextDescription || null);
+          db.prepare("UPDATE subcategories SET category_name = ? WHERE category_name = ?").run(nextName, oldName);
+          db.prepare("UPDATE inventory_items SET category = ? WHERE category = ?").run(nextName, oldName);
+          db.prepare("DELETE FROM categories WHERE name = ?").run(oldName);
+        } else {
+          db.prepare("UPDATE categories SET description = ? WHERE name = ?").run(nextDescription || null, oldName);
+        }
+        return { id: nextName, name: nextName, description: nextDescription || null };
+      }));
+    },
+    async deleteCategory(id) {
+      return transactionManager.runInTransaction(async () => runSerialized(() => {
+        const name = String(id);
+        const existing = db.prepare("SELECT name, description FROM categories WHERE name = ?").get(name);
+        if (!existing) return null;
+        const usage = db.prepare("SELECT COUNT(*) AS count FROM inventory_items WHERE category = ?").get(name)?.count || 0;
+        if (Number(usage) > 0) throw new ConflictError("This category is already used by inventory items and cannot be deleted.");
+        db.prepare("DELETE FROM subcategories WHERE category_name = ?").run(name);
+        db.prepare("DELETE FROM categories WHERE name = ?").run(name);
+        return { id: name, ...existing };
+      }));
+    },
+    async updateSubcategory(id, { name }) {
+      return transactionManager.runInTransaction(async () => runSerialized(() => {
+        const existing = db.prepare("SELECT id, category_name, name FROM subcategories WHERE id = ?").get(String(id));
+        if (!existing) return null;
+        const cleanName = String(name || "").trim();
+        const duplicate = db.prepare("SELECT id FROM subcategories WHERE category_name = ? AND lower(trim(name)) = lower(trim(?)) AND id <> ?")
+          .get(existing.category_name, cleanName, String(id));
+        if (duplicate) throw new ConflictError("That subcategory already exists in this category.");
+        db.prepare("UPDATE subcategories SET name = ? WHERE id = ?").run(cleanName, String(id));
+        db.prepare("UPDATE inventory_items SET subcategory = ? WHERE category = ? AND subcategory = ?")
+          .run(cleanName, existing.category_name, existing.name);
+        return { id: String(id), name: cleanName, category: existing.category_name };
+      }));
+    },
+    async deleteSubcategory(id) {
+      return transactionManager.runInTransaction(async () => runSerialized(() => {
+        const existing = db.prepare("SELECT id, category_name, name FROM subcategories WHERE id = ?").get(String(id));
+        if (!existing) return null;
+        const usage = db.prepare("SELECT COUNT(*) AS count FROM inventory_items WHERE category = ? AND subcategory = ?")
+          .get(existing.category_name, existing.name)?.count || 0;
+        if (Number(usage) > 0) throw new ConflictError("This subcategory is already used by inventory items and cannot be deleted.");
+        db.prepare("DELETE FROM subcategories WHERE id = ?").run(String(id));
+        return { id: String(id), name: existing.name, category: existing.category_name };
+      }));
     },
     async listSubcategoriesMap() {
       return runSerialized(() => {
         const catRows = db.prepare("SELECT name FROM categories ORDER BY rowid ASC").all();
         const subRows = db.prepare("SELECT category_name, name FROM subcategories ORDER BY rowid ASC").all();
         const map = {};
-        for (const cat of catRows) {
-          map[cat.name] = [];
-        }
+        for (const cat of catRows) map[cat.name] = [];
         for (const row of subRows) {
           if (!map[row.category_name]) map[row.category_name] = [];
           map[row.category_name].push(row.name);
@@ -364,35 +453,16 @@ export function createSqliteRepositories(db) {
       return transactionManager.runInTransaction(async () => {
         const cleanCategory = String(categoryName || "").trim();
         const cleanSub = String(subcategoryName || "").trim();
-
-        db.prepare("INSERT OR IGNORE INTO categories (name, description) VALUES (?, ?)").run(
-          cleanCategory,
-          `${cleanCategory} inventory category`
-        );
-
-        const existing = db
-          .prepare("SELECT id, name FROM subcategories WHERE category_name = ? AND lower(name) = lower(?)")
-          .get(cleanCategory, cleanSub);
-
+        const categoryExists = await this.exists(cleanCategory);
+        if (!categoryExists) throw new ValidationError(`Unknown category: ${cleanCategory}`);
+        const existing = await this.findCanonicalSubcategory(cleanCategory, cleanSub);
         if (!existing) {
-          db.prepare("INSERT INTO subcategories (id, category_name, name) VALUES (?, ?, ?)").run(
-            `SUB-${randomUUID().slice(0, 8).toUpperCase()}`,
-            cleanCategory,
-            cleanSub
-          );
+          db.prepare("INSERT INTO subcategories (id, category_name, name) VALUES (?, ?, ?)")
+            .run(`SUB-${randomUUID().slice(0, 8).toUpperCase()}`, cleanCategory, cleanSub);
         }
-
-        const list = db
-          .prepare("SELECT name FROM subcategories WHERE category_name = ? ORDER BY rowid ASC")
-          .all(cleanCategory)
-          .map((r) => r.name);
-
-        return {
-          category: cleanCategory,
-          subcategories: list,
-          added: existing ? existing.name : cleanSub,
-          alreadyExists: Boolean(existing)
-        };
+        const list = db.prepare("SELECT name FROM subcategories WHERE category_name = ? ORDER BY rowid ASC")
+          .all(cleanCategory).map((r) => r.name);
+        return { category: cleanCategory, subcategories: list, added: existing || cleanSub, alreadyExists: Boolean(existing) };
       });
     }
   };
