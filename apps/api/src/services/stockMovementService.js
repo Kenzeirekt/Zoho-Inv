@@ -49,7 +49,8 @@ export function createStockMovementService(repos) {
     referenceType = "MANUAL",
     referenceId = null,
     createdBy,
-    nextStatus = undefined
+    nextStatus = undefined,
+    reconciledAt = null
   }) {
     if (!INBOUND_MOVEMENT_TYPES.has(movementType) && !OUTBOUND_MOVEMENT_TYPES.has(movementType)) {
       throw new ValidationError(`Unsupported movementType: ${movementType}`);
@@ -108,6 +109,7 @@ export function createStockMovementService(repos) {
       const updatedItem = await repos.inventory.setQuantityAndStatus(item.id, {
         quantity: quantityAfter,
         status: nextStatus,
+        reconciledAt,
         expectedQuantity: quantityBefore,
         expectedVersion: item.version
       });
