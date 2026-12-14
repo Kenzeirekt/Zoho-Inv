@@ -258,6 +258,98 @@ export function createPostgresRepositories(pool) {
       const r = await query("SELECT 1 FROM categories WHERE lower(trim(name)) = lower(trim($1)) LIMIT 1", [String(name || "").trim()]);
       return r.rowCount > 0;
     },
+    async listCategories() {
+      const r = await query(`
+        SELECT c.catagoryid AS id, c.name, c.description, c.created_at,
+          sc.subcategoryid, sc.name AS subcategory_name
+        FROM categories c
+        LEFT JOIN subcategories sc ON sc.catagoryid = c.catagoryid
+        ORDER BY c.created_at ASC, c.catagoryid ASC, sc.created_at ASC, sc.subcategoryid ASC`);
+      const result = new Map();
+      for (const row of r.rows) {
+        if (!result.has(row.id)) result.set(row.id, {
+          id: row.id, name: row.name, description: row.description ?? null,
+          createdAt: row.created_at, subcategories: []
+        });
+        if (row.subcategoryid !== null) {
+          result.get(row.id).subcategories.push({ id: row.subcategoryid, name: row.subcategory_name });
+        }
+      }
+      return [...result.values()];
+    },
+    async createCategory({ name, description = null }) {
+      try {
+        const r = await query(
+          "INSERT INTO categories (name, description) VALUES ($1, $2) RETURNING catagoryid AS id, name, description, created_at",
+          [String(name || "").trim(), description || null]
+        );
+        return { ...r.rows[0], createdAt: r.rows[0].created_at, subcategories: [] };
+      } catch (error) {
+        if (isUniqueViolation(error)) throw new ConflictError(`Category '${String(name).trim()}' already exists`);
+        throw error;
+      }
+    },
+    async updateCategory(id, fields) {
+      const existingResult = await query("SELECT catagoryid AS id, name, description, created_at FROM categories WHERE catagoryid = $1", [Number(id)]);
+      const existing = existingResult.rows[0];
+      if (!existing) return null;
+      const name = fields.name !== undefined ? String(fields.name).trim() : existing.name;
+      const description = fields.description !== undefined ? fields.description : existing.description;
+      try {
+        const r = await query(
+          "UPDATE categories SET name = $1, description = $2 WHERE catagoryid = $3 RETURNING catagoryid AS id, name, description, created_at",
+          [name, description || null, Number(id)]
+        );
+        return { ...r.rows[0], createdAt: r.rows[0].created_at };
+      } catch (error) {
+        if (isUniqueViolation(error)) throw new ConflictError(`Category '${name}' already exists`);
+        throw error;
+      }
+    },
+    async deleteCategory(id) {
+      const categoryId = Number(id);
+      const found = await query("SELECT catagoryid AS id, name, description FROM categories WHERE catagoryid = $1", [categoryId]);
+      if (!found.rowCount) return null;
+      const usage = await query("SELECT COUNT(*)::int AS count FROM inventory_items WHERE categoryid = $1", [categoryId]);
+      if (Number(usage.rows[0]?.count || 0) > 0) {
+        throw new ConflictError("This category is already used by inventory items and cannot be deleted.");
+      }
+      await query("DELETE FROM subcategories WHERE catagoryid = $1", [categoryId]);
+      await query("DELETE FROM categories WHERE catagoryid = $1", [categoryId]);
+      return found.rows[0];
+    },
+    async updateSubcategory(id, { name }) {
+      const subcategoryId = Number(id);
+      const existing = await query(`
+        SELECT sc.subcategoryid AS id, sc.name, c.name AS category
+        FROM subcategories sc JOIN categories c ON c.catagoryid = sc.catagoryid
+        WHERE sc.subcategoryid = $1`, [subcategoryId]);
+      if (!existing.rowCount) return null;
+      try {
+        const updated = await query(
+          "UPDATE subcategories SET name = $1 WHERE subcategoryid = $2 RETURNING subcategoryid AS id, name",
+          [String(name || "").trim(), subcategoryId]
+        );
+        return { ...updated.rows[0], category: existing.rows[0].category };
+      } catch (error) {
+        if (isUniqueViolation(error)) throw new ConflictError("That subcategory already exists in this category.");
+        throw error;
+      }
+    },
+    async deleteSubcategory(id) {
+      const subcategoryId = Number(id);
+      const found = await query(`
+        SELECT sc.subcategoryid AS id, sc.name, c.name AS category
+        FROM subcategories sc JOIN categories c ON c.catagoryid = sc.catagoryid
+        WHERE sc.subcategoryid = $1`, [subcategoryId]);
+      if (!found.rowCount) return null;
+      const usage = await query("SELECT COUNT(*)::int AS count FROM inventory_items WHERE subcategoryid = $1", [subcategoryId]);
+      if (Number(usage.rows[0]?.count || 0) > 0) {
+        throw new ConflictError("This subcategory is already used by inventory items and cannot be deleted.");
+      }
+      await query("DELETE FROM subcategories WHERE subcategoryid = $1", [subcategoryId]);
+      return found.rows[0];
+    },
     async listSubcategoriesMap() {
       const r = await query(`
         SELECT c.name AS category_name, sc.name AS subcategory_name
