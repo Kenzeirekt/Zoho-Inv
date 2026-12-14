@@ -1077,53 +1077,53 @@ function batchInvoicePage() {
   const selected=state.items.filter(item=>state.selectedItemIds.includes(item.id)&&item.status==="pending");
   if(!selected.length)return selectionPage();
   const draft=getBatchInvoiceDraft(selected),{subtotal,total,paid,outstanding}=computeBatchInvoiceTotals();
-  return \`
-    <div class="panel"><div class="detail-header"><div><h2>Batch Reconcile to Single Invoice</h2><p>\${selected.length} entries will be reconciled against one supplier bill.</p></div><button class="button secondary" data-page="selection">← Back</button></div>
+  return `
+    <div class="panel"><div class="detail-header"><div><h2>Batch Reconcile to Single Invoice</h2><p>${selected.length} entries will be reconciled against one supplier bill.</p></div><button class="button secondary" data-page="selection">← Back</button></div>
       <form id="batch-invoice-form">
         <div class="section-title blue">Supplier & Invoice Details</div>
         <div class="form-grid">
-          <div class="field"><label>Invoice Date *</label><input name="invoiceDate" type="date" value="\${esc(draft.invoiceDate)}" required></div>
-          <div class="field"><label>Invoice Number *</label><input name="invoiceNumber" value="\${esc(draft.invoiceNumber)}" required></div>
-          <div class="field"><label>Supplier / Vendor *</label><input name="supplier" value="\${esc(draft.supplier)}" placeholder="Enter supplier name" required></div>
-          <div class="field"><label>Purchase Method *</label><select name="purchaseMethod">\${["Direct Supplier","Local Market","Online Marketplace","Wholesale Distributor"].map(x=>\`<option value="\${esc(x)}" \${draft.purchaseMethod===x?"selected":""}>\${esc(x)}</option>\`).join("")}</select></div>
+          <div class="field"><label>Invoice Date *</label><input name="invoiceDate" type="date" value="${esc(draft.invoiceDate)}" required></div>
+          <div class="field"><label>Invoice Number *</label><input name="invoiceNumber" value="${esc(draft.invoiceNumber)}" required></div>
+          <div class="field"><label>Supplier / Vendor *</label><input name="supplier" value="${esc(draft.supplier)}" placeholder="Enter supplier name" required></div>
+          <div class="field"><label>Purchase Method *</label><select name="purchaseMethod">${["Direct Supplier","Local Market","Online Marketplace","Wholesale Distributor"].map(x=>`<option value="${esc(x)}" ${draft.purchaseMethod===x?"selected":""}>${esc(x)}</option>`).join("")}</select></div>
         </div>
         <div class="section-title amber">Invoice Lines & Physical Verification</div>
         <p style="font-size:12px;color:var(--muted)">Enter the bill quantity, physically verified quantity and unit price for each item. Differences are posted as separate stock adjustments.</p>
-        \${selected.map((item,i)=>{const line=draft.lines[i];return \`<div class="payment-edit-card" style="margin-bottom:10px"><strong>\${esc(item.description)}</strong><div style="font-size:11px;color:var(--muted);margin:3px 0 9px">Current stock: \${item.quantity} \${esc(item.unit)}</div><div class="form-grid">
-          <div class="field"><label>Invoice Quantity (\${esc(item.unit)}) *</label><input name="invoiceQty-\${i}" type="number" min="0.001" step="0.001" value="\${esc(line.invoiceQuantity)}" required></div>
-          <div class="field"><label>Verified Quantity (\${esc(item.unit)}) *</label><input name="verifiedQty-\${i}" type="number" min="0" step="0.001" value="\${esc(line.verifiedQuantity)}" required></div>
-          <div class="field"><label>Unit Price (₹ / \${esc(item.unit)}) *</label><input name="unitPrice-\${i}" type="number" min="0" step="0.01" value="\${esc(line.unitPrice)}" required></div>
-        </div></div>\`;}).join("")}
+        ${selected.map((item,i)=>{const line=draft.lines[i];return `<div class="payment-edit-card" style="margin-bottom:10px"><strong>${esc(item.description)}</strong><div style="font-size:11px;color:var(--muted);margin:3px 0 9px">Current stock: ${item.quantity} ${esc(item.unit)}</div><div class="form-grid">
+          <div class="field"><label>Invoice Quantity (${esc(item.unit)}) *</label><input name="invoiceQty-${i}" type="number" min="0.001" step="0.001" value="${esc(line.invoiceQuantity)}" required></div>
+          <div class="field"><label>Verified Quantity (${esc(item.unit)}) *</label><input name="verifiedQty-${i}" type="number" min="0" step="0.001" value="${esc(line.verifiedQuantity)}" required></div>
+          <div class="field"><label>Unit Price (₹ / ${esc(item.unit)}) *</label><input name="unitPrice-${i}" type="number" min="0" step="0.01" value="${esc(line.unitPrice)}" required></div>
+        </div></div>`;}).join("")}
         <div class="section-title amber">Financial Breakdown</div>
         <div class="form-grid">
-          <div class="field"><label>Subtotal (₹)</label><input id="batch-invoice-subtotal" value="\${money(subtotal)}" readonly></div>
-          <div class="field"><label>Discount (₹)</label><input name="discount" type="number" min="0" step="0.01" value="\${esc(draft.discount)}"></div>
-          <div class="field"><label>Tax / GST (₹)</label><input name="taxAmount" type="number" min="0" step="0.01" value="\${esc(draft.taxAmount)}"></div>
-          <div class="field full"><label>Other Charges / Freight (₹)</label><input name="otherCharges" type="number" min="0" step="0.01" value="\${esc(draft.otherCharges)}"></div>
+          <div class="field"><label>Subtotal (₹)</label><input id="batch-invoice-subtotal" value="${money(subtotal)}" readonly></div>
+          <div class="field"><label>Discount (₹)</label><input name="discount" type="number" min="0" step="0.01" value="${esc(draft.discount)}"></div>
+          <div class="field"><label>Tax / GST (₹)</label><input name="taxAmount" type="number" min="0" step="0.01" value="${esc(draft.taxAmount)}"></div>
+          <div class="field full"><label>Other Charges / Freight (₹)</label><input name="otherCharges" type="number" min="0" step="0.01" value="${esc(draft.otherCharges)}"></div>
         </div>
         <div class="financial-summary">
-          <div class="money-card total"><small>Total Invoice Amount</small><strong id="batch-summary-total">\${money(total)}</strong></div>
-          <div class="money-card"><small>Total Paid</small><strong id="batch-summary-paid">\${money(paid)}</strong></div>
-          <div class="money-card outstanding"><small>Outstanding Balance</small><strong id="batch-summary-outstanding" style="\${outstanding < -0.01 ? "color:var(--danger)" : ""}">\${money(outstanding)}</strong></div>
+          <div class="money-card total"><small>Total Invoice Amount</small><strong id="batch-summary-total">${money(total)}</strong></div>
+          <div class="money-card"><small>Total Paid</small><strong id="batch-summary-paid">${money(paid)}</strong></div>
+          <div class="money-card outstanding"><small>Outstanding Balance</small><strong id="batch-summary-outstanding" style="${outstanding < -0.01 ? "color:var(--danger)" : ""}">${money(outstanding)}</strong></div>
         </div>
         <div class="section-title purple" style="justify-content:space-between"><span>Payment Details</span><button type="button" class="button secondary" style="min-height:36px;padding:4px 10px;font-size:11.5px" id="batch-add-payment-btn">＋ Add Split Payment</button></div>
         <div class="payment-list" id="batch-payment-list-container">
-          \${state.batchPayments.length===0?\`<div class="empty" style="padding:18px 10px">No payments added yet. Add payment entries for amounts paid against this shared invoice.</div>\`:state.batchPayments.map((payment,idx)=>\`
-            <div class="payment-edit-card" data-batch-payment-idx="\${idx}">
-              <div class="payment-edit-head"><span>Payment #\${idx+1}</span><button type="button" class="button danger" style="min-height:34px;padding:3px 9px;font-size:11px" data-batch-remove-payment="\${idx}">Remove</button></div>
+          ${state.batchPayments.length===0?`<div class="empty" style="padding:18px 10px">No payments added yet. Add payment entries for amounts paid against this shared invoice.</div>`:state.batchPayments.map((payment,idx)=>`
+            <div class="payment-edit-card" data-batch-payment-idx="${idx}">
+              <div class="payment-edit-head"><span>Payment #${idx+1}</span><button type="button" class="button danger" style="min-height:34px;padding:3px 9px;font-size:11px" data-batch-remove-payment="${idx}">Remove</button></div>
               <div class="form-grid">
-                <div class="field"><label>Date *</label><input type="date" data-batch-pay-field="paymentDate" data-idx="\${idx}" value="\${esc(payment.paymentDate)}" required></div>
-                <div class="field"><label>Amount (₹) *</label><input type="number" min="0.01" step="0.01" data-batch-pay-field="amount" data-idx="\${idx}" value="\${esc(payment.amount)}" required></div>
-                <div class="field"><label>Method *</label><select data-batch-pay-field="paymentMethod" data-idx="\${idx}">\${["UPI","NEFT","Bank Transfer","Cash","Card","Cheque"].map(m=>\`<option value="\${esc(m)}" \${payment.paymentMethod===m?"selected":""}>\${esc(m)}</option>\`).join("")}</select></div>
-                <div class="field"><label>Source *</label><input data-batch-pay-field="paymentSource" data-idx="\${idx}" value="\${esc(payment.paymentSource)}" placeholder="e.g. Business Bank A/c" required></div>
-                <div class="field full"><label>Transaction Reference</label><input data-batch-pay-field="transactionReference" data-idx="\${idx}" value="\${esc(payment.transactionReference||"")}" placeholder="UTR / Receipt / Cheque #"></div>
+                <div class="field"><label>Date *</label><input type="date" data-batch-pay-field="paymentDate" data-idx="${idx}" value="${esc(payment.paymentDate)}" required></div>
+                <div class="field"><label>Amount (₹) *</label><input type="number" min="0.01" step="0.01" data-batch-pay-field="amount" data-idx="${idx}" value="${esc(payment.amount)}" required></div>
+                <div class="field"><label>Method *</label><select data-batch-pay-field="paymentMethod" data-idx="${idx}">${["UPI","NEFT","Bank Transfer","Cash","Card","Cheque"].map(m=>`<option value="${esc(m)}" ${payment.paymentMethod===m?"selected":""}>${esc(m)}</option>`).join("")}</select></div>
+                <div class="field"><label>Source *</label><input data-batch-pay-field="paymentSource" data-idx="${idx}" value="${esc(payment.paymentSource)}" placeholder="e.g. Business Bank A/c" required></div>
+                <div class="field full"><label>Transaction Reference</label><input data-batch-pay-field="transactionReference" data-idx="${idx}" value="${esc(payment.transactionReference||"")}" placeholder="UTR / Receipt / Cheque #"></div>
               </div>
-            </div>\`).join("")}
+            </div>`).join("")}
         </div>
-        <div class="field" style="margin-top:12px"><label>Invoice Notes</label><textarea name="notes">\${esc(draft.notes)}</textarea></div>
-        <div class="form-actions"><button type="button" class="button secondary" data-page="selection">Cancel</button><button type="submit" class="button primary">Save Invoice & Reconcile \${selected.length} Entries</button></div>
+        <div class="field" style="margin-top:12px"><label>Invoice Notes</label><textarea name="notes">${esc(draft.notes)}</textarea></div>
+        <div class="form-actions"><button type="button" class="button secondary" data-page="selection">Cancel</button><button type="submit" class="button primary">Save Invoice & Reconcile ${selected.length} Entries</button></div>
       </form>
-    </div>\`;
+    </div>`;
 }
 
 function reconciliationPage() {
