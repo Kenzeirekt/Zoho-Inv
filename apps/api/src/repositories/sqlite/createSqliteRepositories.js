@@ -35,6 +35,9 @@ function mapInventoryRow(row) {
     location: row.location,
     pack_dimension: row.pack_dimension ?? null,
     packDimension: row.pack_dimension ?? null,
+    numberOfUnits: Number(row.number_of_units ?? 1),
+    packageTypeId: row.package_type_id ?? null,
+    packageTypeName: row.package_type_name_snapshot ?? null,
     status: row.status,
     version: Number(row.version ?? 1),
     image: row.image ?? null,
@@ -469,6 +472,23 @@ export function createSqliteRepositories(db) {
     }
   };
 
+  const packageTypes = {
+    async list({ activeOnly = true } = {}) {
+      return runSerialized(() => db.prepare("SELECT id,name,is_active,created_at,updated_at FROM package_types WHERE (? = 0 OR is_active = 1) ORDER BY name COLLATE NOCASE").all(activeOnly ? 1 : 0).map(row => ({ id:Number(row.id), name:row.name, isActive:Boolean(row.is_active), createdAt:row.created_at, updatedAt:row.updated_at })));
+    },
+    async findActiveById(id) {
+      return runSerialized(() => { const row=db.prepare("SELECT id,name,is_active FROM package_types WHERE id=? AND is_active=1").get(Number(id)); return row ? {id:Number(row.id),name:row.name,isActive:Boolean(row.is_active)} : null; });
+    },
+    async create({name,createdBy=null}) {
+      return runSerialized(() => { try { const result=db.prepare("INSERT INTO package_types(name,created_by) VALUES(?,?)").run(String(name).trim(),createdBy); return {id:Number(result.lastInsertRowid),name:String(name).trim(),isActive:true}; } catch(err) { if(String(err.message||"").includes("UNIQUE")) throw new ConflictError("That package type already exists"); throw err; } });
+    },
+    async update(id,{name}) {
+      return runSerialized(() => { try { const result=db.prepare("UPDATE package_types SET name=?,updated_at=datetime('now') WHERE id=?").run(String(name).trim(),Number(id)); if(!result.changes)return null; return {id:Number(id),name:String(name).trim(),isActive:true}; } catch(err) { if(String(err.message||"").includes("UNIQUE")) throw new ConflictError("That package type already exists"); throw err; } });
+    },
+    async deactivate(id) {
+      return runSerialized(() => { const row=db.prepare("SELECT id,name FROM package_types WHERE id=?").get(Number(id)); if(!row)return null; db.prepare("UPDATE package_types SET is_active=0,updated_at=datetime('now') WHERE id=?").run(Number(id)); return {id:Number(row.id),name:row.name,isActive:false}; });
+    }
+  };
   const suppliers = {
     async list({ search = "", activeOnly = false } = {}) {
       return runSerialized(() => {
@@ -616,6 +636,9 @@ export function createSqliteRepositories(db) {
       unit,
       location,
       packDimension = null,
+      numberOfUnits = 1,
+      packageTypeId = null,
+      packageTypeName = null,
       status = "pending",
       image = null,
       notes = null,
@@ -626,11 +649,11 @@ export function createSqliteRepositories(db) {
         db.prepare(`
           INSERT INTO inventory_items (
             id, description, category, subcategory, quantity, unit, location,
-            pack_dimension, status, version, image, notes, entered_at, created_by
+            pack_dimension, number_of_units, package_type_id, package_type_name_snapshot, status, version, image, notes, entered_at, created_by
           )
           VALUES (
             @id, @description, @category, @subcategory, @quantity, @unit, @location,
-            @packDimension, @status, 1, @image, @notes, @enteredAt, @createdBy
+            @packDimension, @numberOfUnits, @packageTypeId, @packageTypeName, @status, 1, @image, @notes, @enteredAt, @createdBy
           )
         `).run({
           id,
@@ -641,6 +664,9 @@ export function createSqliteRepositories(db) {
           unit,
           location,
           packDimension: packDimension || null,
+          numberOfUnits,
+          packageTypeId,
+          packageTypeName,
           status,
           image: image || null,
           notes: notes || null,
@@ -680,6 +706,9 @@ export function createSqliteRepositories(db) {
               unit = ?,
               location = ?,
               pack_dimension = ?,
+              number_of_units = COALESCE(?, number_of_units),
+              package_type_id = COALESCE(?, package_type_id),
+              package_type_name_snapshot = COALESCE(?, package_type_name_snapshot),
               image = ?,
               notes = ?,
               version = version + 1,
@@ -693,6 +722,9 @@ export function createSqliteRepositories(db) {
           fields.unit !== undefined ? fields.unit : existing.unit,
           fields.location !== undefined ? fields.location : existing.location,
           fields.packDimension !== undefined ? fields.packDimension : existing.packDimension,
+          fields.numberOfUnits !== undefined ? Number(fields.numberOfUnits) : null,
+          fields.packageTypeId !== undefined ? fields.packageTypeId : null,
+          fields.packageTypeName !== undefined ? fields.packageTypeName : null,
           fields.image !== undefined ? fields.image : existing.image,
           fields.notes !== undefined ? fields.notes : existing.notes,
           id,
@@ -1429,6 +1461,7 @@ export function createSqliteRepositories(db) {
     categories,
     suppliers,
     inventory,
+    packageTypes,
     stockMovements,
     purchaseInvoices,
     idempotency,
