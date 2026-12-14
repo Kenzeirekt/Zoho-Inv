@@ -897,7 +897,7 @@ app.get("/api/subcategories", requireAuth, async (_req, res, next) => {
   }
 });
 
-app.post("/api/subcategories", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+app.post("/api/subcategories", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), async (req, res, next) => {
   try {
     const parsed = subcategorySchema.safeParse(req.body);
     if (!parsed.success) {
