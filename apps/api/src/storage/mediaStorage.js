@@ -92,6 +92,31 @@ export function createMediaStorage({
     throw new Error(`Unsupported MEDIA_STORAGE_ADAPTER: ${adapter}`);
   }
 
+  async function persistInvoiceImage(imageValue, invoiceIntakeId) {
+    if (!imageValue) return null;
+    if (adapter === "local") return imageValue;
+    if (adapter === "supabase") {
+      if (/^https:\/\//i.test(imageValue)) return imageValue;
+      const match=String(imageValue).match(DATA_URL_RE);
+      if(!match) {
+        if(/^supabase-storage:\/\//i.test(imageValue))return imageValue;
+        throw new AppError("Invoice bill storage expects an image data URL or existing storage key.",400,"INVALID_MEDIA");
+      }
+      if(!supabaseUrl||!supabaseServiceRoleKey)throw new AppError("Supabase Storage is not configured.",503,"SUPABASE_STORAGE_NOT_CONFIGURED");
+      const mimeType=match[1].toLowerCase().replace("image/jpg","image/jpeg");
+      const ext=mimeType.split("/")[1]==="jpeg"?"jpg":mimeType.split("/")[1];
+      const key=`invoice-intakes/${encodeURIComponent(invoiceIntakeId)}/${randomUUID()}.${ext}`;
+      const response=await fetch(`${supabaseUrl.replace(/\/$/,"")}/storage/v1/object/stockwise-invoices/${key}`,{
+        method:"POST",headers:{apikey:supabaseServiceRoleKey,Authorization:`Bearer ${supabaseServiceRoleKey}`,"Content-Type":mimeType,"x-upsert":"false"},
+        body:Buffer.from(match[2],"base64")
+      });
+      if(!response.ok){const detail=await response.text().catch(()=>"");throw new AppError(`Supabase invoice image upload failed (${response.status}): ${detail.slice(0,300)}`,502,"SUPABASE_STORAGE_UPLOAD_FAILED");}
+      return `supabase-storage://stockwise-invoices/${key}`;
+    }
+    if(adapter==="stratus") return persistItemImage(imageValue,`invoice-intakes/${invoiceIntakeId}`);
+    throw new Error(`Unsupported MEDIA_STORAGE_ADAPTER: ${adapter}`);
+  }
+
   async function resolveItemImageUrl(storedValue, expirySeconds = 300) {
     if (!storedValue) return null;
     if (/^supabase-storage:\/\//i.test(storedValue)) {
@@ -146,6 +171,7 @@ export function createMediaStorage({
   return {
     adapter,
     persistItemImage,
+    persistInvoiceImage,
     resolveItemImageUrl
   };
 }
