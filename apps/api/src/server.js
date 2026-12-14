@@ -1100,15 +1100,20 @@ app.post("/api/invoice-intakes", requireAuth, async (req,res,next)=>{
   try {
     const parsed=invoiceIntakeCreateSchema.safeParse(req.body);
     if(!parsed.success)return res.status(400).json({error:"Invalid invoice intake",details:parsed.error.flatten()});
-    const id=`IINT-${randomUUID().slice(0,10).toUpperCase()}`;
-    const billImagePath=await mediaStorage.persistInvoiceImage(parsed.data.billImage,id);
-    const created=await repositories.purchaseInvoices.createInvoiceIntake({
-      id,intakeDate:parsed.data.intakeDate,supplierName:parsed.data.supplierName || null,
-      billImagePath,createdBy:req.user.id
+    await runIdempotent({
+      req,res,repositories,statusCode:201,
+      action:async()=>{
+        const id=`IINT-${randomUUID().slice(0,10).toUpperCase()}`;
+        const billImagePath=await mediaStorage.persistInvoiceImage(parsed.data.billImage,id);
+        const created=await repositories.purchaseInvoices.createInvoiceIntake({
+          id,intakeDate:parsed.data.intakeDate,supplierName:parsed.data.supplierName || null,
+          billImagePath,createdBy:req.user.id
+        });
+        await auditService.recordStrict({user:req.user,operationType:"INVOICE_INTAKE_CREATE",entityType:"invoice_intake",entityId:id,newValue:{...created,billImagePath:"[private storage object]"},ipAddress:getClientIp(req)});
+        created.billImageUrl=await mediaStorage.resolveItemImageUrl(created.billImagePath).catch(()=>null);
+        return created;
+      }
     });
-    await auditService.recordStrict({user:req.user,operationType:"INVOICE_INTAKE_CREATE",entityType:"invoice_intake",entityId:id,newValue:{...created,billImagePath:"[private storage object]"},ipAddress:getClientIp(req)});
-    created.billImageUrl=await mediaStorage.resolveItemImageUrl(created.billImagePath).catch(()=>null);
-    res.status(201).json(created);
   } catch(err){next(err);}
 });
 
