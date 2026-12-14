@@ -148,7 +148,8 @@ export const MIGRATIONS = [
           entered_at TEXT NOT NULL,
           created_by TEXT NOT NULL,
           created_at TEXT NOT NULL DEFAULT (datetime('now')),
-          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          reconciled_at TEXT
         );
 
         CREATE TABLE IF NOT EXISTS stock_movements (
@@ -1051,6 +1052,42 @@ export const MIGRATIONS = [
       // Existing rows keep legacy pack_dimension values; no package type is inferred.
     }
   }
+  ,{
+    version: 11,
+    name: "011_inventory_finalization_and_invoice_intake_queue",
+    requiresForeignKeysOff: false,
+    up: (targetDb) => {
+      const inventoryCols = targetDb.prepare("PRAGMA table_info(inventory_items)").all().map((c) => c.name);
+      if (!inventoryCols.includes("reconciled_at")) targetDb.exec("ALTER TABLE inventory_items ADD COLUMN reconciled_at TEXT;");
+      targetDb.exec(`
+        CREATE TABLE IF NOT EXISTS invoice_intakes (
+          id TEXT PRIMARY KEY,
+          intake_date TEXT NOT NULL,
+          supplier_name TEXT,
+          bill_image_path TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','reconciled')),
+          reconciliation_date TEXT,
+          invoice_number TEXT,
+          invoice_date TEXT,
+          purchase_method TEXT,
+          subtotal REAL NOT NULL DEFAULT 0 CHECK (subtotal >= 0),
+          discount REAL NOT NULL DEFAULT 0 CHECK (discount >= 0),
+          tax_amount REAL NOT NULL DEFAULT 0 CHECK (tax_amount >= 0),
+          other_charges REAL NOT NULL DEFAULT 0 CHECK (other_charges >= 0),
+          total_amount REAL NOT NULL DEFAULT 0 CHECK (total_amount >= 0),
+          payments_json TEXT NOT NULL DEFAULT '[]',
+          notes TEXT,
+          created_by TEXT NOT NULL REFERENCES users(id),
+          reconciled_by TEXT REFERENCES users(id),
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_invoice_intakes_status_date
+          ON invoice_intakes(status, intake_date DESC, created_at DESC);
+      `);
+    }
+  }
+
 ];
 
 export function runMigrationsOn(targetDb, options = {}) {
