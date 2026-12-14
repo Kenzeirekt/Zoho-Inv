@@ -131,7 +131,7 @@ button { cursor: pointer; }
   backdrop-filter: blur(12px);
   border-top: 1px solid #dce5e4;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   align-items: center;
   flex-shrink: 0;
   position: relative;
