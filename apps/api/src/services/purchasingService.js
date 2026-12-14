@@ -226,6 +226,15 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
       });
 
       const normalizedLines = await normalizeAndValidateLines(payload.lines, user);
+      if (payload.finalizeItems) {
+        if (!isBusinessWideRole(user)) throw new ForbiddenError("Only Managers and Admins can reconcile inventory");
+        const ids = normalizedLines.map(line => line.item.id);
+        if (new Set(ids).size !== ids.length) throw new ValidationError("An inventory entry may appear only once on an invoice");
+        for (const line of normalizedLines) {
+          if (line.item.status === "finalized" || line.item.status === "reconciled") throw new ConflictError(`Inventory item ${line.item.id} has already been reconciled`);
+          if (await repos.purchaseInvoices.findLatestByItemId(line.item.id)) throw new ConflictError(`Inventory item ${line.item.id} is already linked to an invoice`);
+        }
+      }
       const payments = payload.payments || [];
       const totals = computeHeaderTotalsAndStatus(payload, normalizedLines, payments);
 
@@ -249,8 +258,30 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
       const lines = await repos.purchaseInvoices.insertLines(invoiceId, normalizedLines);
       const savedPayments = await repos.purchaseInvoices.replacePayments(invoiceId, payments, user.id);
 
+      if (payload.finalizeItems) {
+        for (const line of normalizedLines) {
+          const verifiedQuantity = line.receivedQuantity ?? line.item.quantity;
+          const difference = round2(verifiedQuantity - Number(line.item.quantity));
+          if (Math.abs(difference) > 0.0001) {
+            await stockMovementService.recordMovement({
+              inventoryItemId: line.item.id,
+              movementType: difference > 0 ? MOVEMENT_TYPES.ADJUSTMENT_IN : MOVEMENT_TYPES.ADJUSTMENT_OUT,
+              quantity: Math.abs(difference),
+              sourceLocation: difference < 0 ? line.item.location : null,
+              destinationLocation: difference > 0 ? line.item.location : null,
+              reason: "Quantity discrepancy recorded during batch invoice reconciliation",
+              referenceType: "RECONCILIATION_ADJUSTMENT",
+              referenceId: invoiceId,
+              createdBy: user.id
+            });
+          }
+          const current = await repos.inventory.findById(line.item.id);
+          await repos.inventory.setQuantityAndStatus(line.item.id, { quantity: Number(current.quantity), status: "reconciled", expectedVersion: current.version });
+        }
+      }
+
       for (const line of normalizedLines) {
-        if (payload.receiveIntoStock || line.receiveIntoStock) {
+        if (!payload.finalizeItems && (payload.receiveIntoStock || line.receiveIntoStock)) {
           const qtyToReceive = line.receivedQuantity ?? line.invoicedQuantity;
           if (qtyToReceive > 0) {
             await stockMovementService.recordMovement({
