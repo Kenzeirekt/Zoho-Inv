@@ -84,6 +84,22 @@ function mapInvoiceLineRow(row) {
   };
 }
 
+function mapInvoiceIntakeRow(row) {
+  if (!row) return null;
+  return {
+    id:row.id,intakeDate:row.intake_date,supplierName:row.supplier_name ?? null,
+    billImagePath:row.bill_image_path,status:row.status,
+    reconciliationDate:row.reconciliation_date ?? null,invoiceNumber:row.invoice_number ?? null,
+    invoiceDate:row.invoice_date ?? null,purchaseMethod:row.purchase_method ?? null,
+    subtotal:Number(row.subtotal || 0),discount:Number(row.discount || 0),
+    taxAmount:Number(row.tax_amount || 0),otherCharges:Number(row.other_charges || 0),
+    totalAmount:Number(row.total_amount || 0),
+    payments:Array.isArray(row.payments)?row.payments:JSON.parse(row.payments || "[]"),
+    notes:row.notes ?? null,createdBy:row.created_by,reconciledBy:row.reconciled_by ?? null,
+    createdAt:row.created_at,updatedAt:row.updated_at
+  };
+}
+
 function mapPaymentRow(row) {
   if (!row) return null;
   return {
@@ -765,6 +781,46 @@ export function createPostgresRepositories(pool) {
         }
         return this.listPaymentsByInvoiceId(invoiceId);
       });
+    }
+    ,
+    async createInvoiceIntake(data) {
+      const id = data.id || `IINT-${randomUUID().slice(0, 10).toUpperCase()}`;
+      const r = await query(`
+        INSERT INTO invoice_intakes (id,intake_date,supplier_name,bill_image_path,created_by)
+        VALUES ($1,$2,$3,$4,$5) RETURNING *
+      `, [id,data.intakeDate,data.supplierName || null,data.billImagePath,data.createdBy]);
+      return mapInvoiceIntakeRow(r.rows[0]);
+    },
+    async listInvoiceIntakes({status = null, search = ""} = {}) {
+      const q = String(search || "").trim();
+      const r = await query(`
+        SELECT * FROM invoice_intakes
+        WHERE ($1::text IS NULL OR status=$1)
+          AND ($2='' OR COALESCE(supplier_name,'') ILIKE $3 OR id ILIKE $3)
+        ORDER BY intake_date DESC, created_at DESC
+      `, [status || null,q,`%${q}%`]);
+      return r.rows.map(mapInvoiceIntakeRow);
+    },
+    async findInvoiceIntakeById(id) {
+      const r = await query("SELECT * FROM invoice_intakes WHERE id=$1",[id]);
+      return mapInvoiceIntakeRow(r.rows[0]);
+    },
+    async reconcileInvoiceIntake(id, data, userId) {
+      const r = await query(`
+        UPDATE invoice_intakes SET status='reconciled', reconciliation_date=now(),
+          invoice_number=$1, invoice_date=$2, purchase_method=$3, subtotal=$4,
+          discount=$5, tax_amount=$6, other_charges=$7, total_amount=$8,
+          payments=$9::jsonb, notes=$10, reconciled_by=$11, updated_at=now()
+        WHERE id=$12 AND status='pending' RETURNING *
+      `, [data.invoiceNumber,data.invoiceDate,data.purchaseMethod,data.subtotal,data.discount,
+        data.taxAmount,data.otherCharges,data.totalAmount,JSON.stringify(data.payments || []),
+        data.notes || null,userId,id]);
+      if (!r.rowCount) {
+        const existing=await this.findInvoiceIntakeById(id);
+        if (!existing) return null;
+        throw new ConflictError("This invoice intake has already been reconciled");
+      }
+      return mapInvoiceIntakeRow(r.rows[0]);
     }
   };
 
