@@ -2006,17 +2006,92 @@ function bindEvents() {
     if(action==="single-invoice"){state.page="batch-invoice";render();return;}
     state.batchQueue=ids.slice();const first=state.batchQueue.shift();if(first)await openReconciliationForItem(first);
   }));
-  document.querySelector("#batch-invoice-form")?.addEventListener("submit",async e=>{
-    e.preventDefault();const form=e.target;if(form.dataset.submitting==="true")return;form.dataset.submitting="true";
+  const batchForm=document.querySelector("#batch-invoice-form");
+  if(batchForm){
+    const syncAndUpdate=()=>{syncBatchInvoiceDraftFromDom();updateBatchInvoiceSummaryDom();};
+    batchForm.querySelectorAll("input,select,textarea").forEach(el=>{
+      el.addEventListener("input",syncAndUpdate);
+      el.addEventListener("change",syncAndUpdate);
+    });
+    document.querySelector("#batch-add-payment-btn")?.addEventListener("click",()=>{
+      syncBatchInvoiceDraftFromDom();
+      const {outstanding}=computeBatchInvoiceTotals();
+      state.batchPayments.push({
+        paymentDate:todayDate(),
+        paymentMethod:state.batchPayments.length?"Cash":"UPI",
+        paymentSource:state.batchPayments.length?"Petty Cash":"Business Bank A/c",
+        amount:outstanding>0?outstanding:0,
+        transactionReference:""
+      });
+      render();
+    });
+    document.querySelectorAll("[data-batch-pay-field]").forEach(el=>{
+      const update=()=>{syncBatchInvoiceDraftFromDom();updateBatchInvoiceSummaryDom();};
+      el.addEventListener("input",update);
+      el.addEventListener("change",update);
+    });
+    document.querySelectorAll("[data-batch-remove-payment]").forEach(btn=>{
+      btn.addEventListener("click",()=>{
+        syncBatchInvoiceDraftFromDom();
+        state.batchPayments.splice(Number(btn.dataset.batchRemovePayment),1);
+        render();
+      });
+    });
+  }
+
+  batchForm?.addEventListener("submit",async e=>{
+    e.preventDefault();
+    const form=e.target;
+    if(form.dataset.submitting==="true")return;
+    syncBatchInvoiceDraftFromDom();
+    const draft=state.batchInvoiceDraft;
+    const selected=state.items.filter(item=>draft?.selectedIds.includes(item.id)&&item.status==="pending");
+    if(!draft||!selected.length){showToast("The selected queue entries are no longer available.");return;}
+    form.dataset.submitting="true";
     const submit=form.querySelector('button[type="submit"]');if(submit)submit.disabled=true;
     try{
-      const data=Object.fromEntries(new FormData(form));
-      const selected=state.items.filter(item=>state.selectedItemIds.includes(item.id)&&item.status==="pending");
-      const lines=selected.map((item,i)=>({inventoryItemId:item.id,invoicedQuantity:Number(data[`invoiceQty-${i}`]),receivedQuantity:Number(data[`verifiedQty-${i}`]),unit:item.unit,unitPrice:Number(data[`unitPrice-${i}`]),verificationStatus:Math.abs(Number(data[`verifiedQty-${i}`])-Number(data[`invoiceQty-${i}`]))<0.0001?"verified":"discrepancy"}));
-      const subtotal=round2(lines.reduce((sum,line)=>sum+line.invoicedQuantity*line.unitPrice,0));
-      await api("/invoices",{method:"POST",idempotencyKey:createIdempotencyKey(),body:JSON.stringify({invoiceNumber:String(data.invoiceNumber).trim(),invoiceDate:data.invoiceDate,supplier:String(data.supplier).trim(),purchaseMethod:data.purchaseMethod,subtotal,totalAmount:subtotal,status:"pending",notes:data.notes||null,lines,payments:[],finalizeItems:true})});
-      await refreshAppData();state.selectedItemIds=[];state.batchQueue=[];state.page="selection";render();showToast("Shared invoice saved and entries reconciled");
-    }catch(err){showError(err);}finally{form.dataset.submitting="false";if(submit)submit.disabled=false;}
+      const subtotal=round2(draft.lines.reduce((sum,line)=>sum+Number(line.invoiceQuantity||0)*Number(line.unitPrice||0),0));
+      const discount=round2(draft.discount),taxAmount=round2(draft.taxAmount),otherCharges=round2(draft.otherCharges);
+      const totalAmount=round2(subtotal-discount+taxAmount+otherCharges);
+      if(totalAmount<0)throw new Error("Discount cannot exceed the invoice charges.");
+      const payments=state.batchPayments.map(p=>({
+        paymentDate:p.paymentDate,
+        paymentMethod:p.paymentMethod,
+        paymentSource:String(p.paymentSource||"").trim(),
+        amount:Number(p.amount),
+        transactionReference:p.transactionReference?String(p.transactionReference).trim():null
+      }));
+      const lines=selected.map(item=>{
+        const line=draft.lines.find(x=>x.inventoryItemId===item.id);
+        if(!line)throw new Error("A selected item is missing its invoice line.");
+        return {
+          inventoryItemId:item.id,
+          invoicedQuantity:Number(line.invoiceQuantity),
+          receivedQuantity:Number(line.verifiedQuantity),
+          unit:item.unit,
+          unitPrice:Number(line.unitPrice),
+          verificationStatus:Math.abs(Number(line.verifiedQuantity)-Number(line.invoiceQuantity))<0.0001?"verified":"discrepancy"
+        };
+      });
+      await api("/invoices",{
+        method:"POST",
+        idempotencyKey:createIdempotencyKey(),
+        body:JSON.stringify({
+          invoiceNumber:String(draft.invoiceNumber||"").trim(),
+          invoiceDate:draft.invoiceDate,
+          supplier:String(draft.supplier||"").trim(),
+          purchaseMethod:draft.purchaseMethod,
+          subtotal,discount,taxAmount,otherCharges,totalAmount,
+          status:"pending",
+          notes:draft.notes?String(draft.notes).trim():null,
+          lines,payments,finalizeItems:true
+        })
+      });
+      await refreshAppData();
+      state.selectedItemIds=[];state.batchQueue=[];state.batchInvoiceDraft=null;state.batchPayments=[];state.page="selection";render();
+      showToast("Shared invoice, payments and reconciliation saved");
+    }catch(err){showError(err);}
+    finally{form.dataset.submitting="false";if(submit)submit.disabled=false;}
   });
 
   // Intake bindings
