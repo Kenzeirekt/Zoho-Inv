@@ -1045,7 +1045,7 @@ export const MIGRATIONS = [
       if (!columns.includes("number_of_units")) targetDb.exec("ALTER TABLE inventory_items ADD COLUMN number_of_units REAL NOT NULL DEFAULT 1 CHECK (number_of_units > 0);");
       if (!columns.includes("package_type_id")) targetDb.exec("ALTER TABLE inventory_items ADD COLUMN package_type_id INTEGER REFERENCES package_types(id) ON DELETE RESTRICT;");
       if (!columns.includes("package_type_name_snapshot")) targetDb.exec("ALTER TABLE inventory_items ADD COLUMN package_type_name_snapshot TEXT;");
-      const names = ["Sealed plastic", "Tin / Bulk tin", "Bosta / Jute bag", "Loose", "Bottle / Jug", "Packaged box", "Plastic box", "Bucket", "Plastic container"];
+      const names = ["sealed plastic", "tin/bulk tin", "bosta/jute bag", "loose", "bottle/jug", "packaged box", "plastic box", "bucket", "plastic container"];
       const insert = targetDb.prepare("INSERT OR IGNORE INTO package_types (name) VALUES (?)");
       for (const name of names) insert.run(name);
       // Existing rows keep legacy pack_dimension values; no package type is inferred.
