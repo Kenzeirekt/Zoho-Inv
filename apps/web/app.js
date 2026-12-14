@@ -1094,6 +1094,7 @@ function batchInvoicePage() {
           <div class="field"><label>Verified Quantity (${esc(item.unit)}) *</label><input name="verifiedQty-${i}" type="number" min="0" step="0.001" value="${esc(line.verifiedQuantity)}" required></div>
           <div class="field"><label>Unit Price (₹ / ${esc(item.unit)}) *</label><input name="unitPrice-${i}" type="number" min="0" step="0.01" value="${esc(line.unitPrice)}" required></div>
         </div></div>`;}).join("")}
+        <div class="field" style="margin-top:12px"><label>Invoice Notes</label><textarea name="notes">${esc(draft.notes)}</textarea></div>
         <div class="section-title amber">Financial Breakdown</div>
         <div class="form-grid">
           <div class="field"><label>Subtotal (₹)</label><input id="batch-invoice-subtotal" value="${money(subtotal)}" readonly></div>
@@ -1120,7 +1121,6 @@ function batchInvoicePage() {
               </div>
             </div>`).join("")}
         </div>
-        <div class="field" style="margin-top:12px"><label>Invoice Notes</label><textarea name="notes">${esc(draft.notes)}</textarea></div>
         <div class="form-actions"><button type="button" class="button secondary" data-page="selection">Cancel</button><button type="submit" class="button primary">Save Invoice & Reconcile ${selected.length} Entries</button></div>
       </form>
     </div>`;
