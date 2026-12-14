@@ -649,7 +649,7 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
 
       await repos.purchaseInvoices.replacePayments(invoiceId, payload.payments, user.id);
 
-      const finalItemStatus = payload.status === "reconciled" ? "finalized" : "pending";
+      const finalItemStatus = payload.status === "reconciled" ? "reconciled" : "pending";
       const qtyDelta = round2(verifiedQty - Number(item.quantity));
       if (Math.abs(qtyDelta) > 0.0001) {
         await stockMovementService.recordMovement({
