@@ -35,6 +35,8 @@ const getDefaultDraft = (category = "Food & Beverage") => ({
   unit: "kg",
   location: "Main Warehouse",
   pack: "",
+  numberOfUnits: 1,
+  packageTypeId: "",
   notes: "",
   category
 });
@@ -46,6 +48,9 @@ const state = {
   user: null,
   usersList: [],
   categories: [],
+  packageTypes: [],
+  selectedItemIds: [],
+  batchQueue: [],
   page: "dashboard",
   items: [],
   selectedItem: null,
@@ -381,10 +386,8 @@ async function refreshAppData() {
   const cachedItemsKey = getCachedItemsStorageKey(userId);
   const cachedSubKey = getCachedSubcategoriesStorageKey(userId);
   try {
-    const [items, subs, categories] = await Promise.all([
-      api("/items"),
-      api("/subcategories").catch(() => null),
-      api("/categories").catch(() => null)
+    const [items, subs, categories, packageTypes] = await Promise.all([
+      api("/items"), api("/subcategories").catch(() => null), api("/categories").catch(() => null), api("/package-types").catch(() => [])
     ]);
     state.items = items;
     if (cachedItemsKey) writeJsonStorage(cachedItemsKey, items);
@@ -393,6 +396,7 @@ async function refreshAppData() {
       if (cachedSubKey) writeJsonStorage(cachedSubKey, subs);
     }
     if (categories) state.categories = categories;
+    state.packageTypes = Array.isArray(packageTypes) ? packageTypes : [];
     if (isAdminUser()) {
       state.usersList = await api("/users").catch(() => []);
     } else {
@@ -429,7 +433,8 @@ function syncIntakeDraftFromDom() {
   const qtyEl = document.querySelector("#intake-qty-input");
   const unitEl = document.querySelector("#intake-unit");
   const locEl = document.querySelector("#intake-location");
-  const packEl = document.querySelector("#intake-pack");
+  const unitsEl = document.querySelector("#intake-number-units");
+  const packageTypeEl = document.querySelector("#intake-package-type");
   const notesEl = document.querySelector("#intake-notes");
   const subEl = document.querySelector("#intake-subcategory-select");
 
@@ -438,7 +443,8 @@ function syncIntakeDraftFromDom() {
   if (qtyEl) state.intakeDraft.quantity = qtyEl.value;
   if (unitEl) state.intakeDraft.unit = unitEl.value;
   if (locEl) state.intakeDraft.location = locEl.value;
-  if (packEl) state.intakeDraft.pack = packEl.value;
+  if (unitsEl) state.intakeDraft.numberOfUnits = unitsEl.value;
+  if (packageTypeEl) state.intakeDraft.packageTypeId = packageTypeEl.value;
   if (notesEl) state.intakeDraft.notes = notesEl.value;
   if (subEl && subEl.value) state.intakeSubcategory = subEl.value;
 }
@@ -526,6 +532,7 @@ function renderMobileShell(pendingCount) {
     dashboard: "Overview",
     intake: "Stock Intake",
     selection: `Reconciliation (${pendingCount})`,
+    "batch-invoice": "Batch Reconcile to Single Invoice",
     reconciliation: state.reconcileDraft?.hasExistingInvoice ? "Invoice & Audit" : "Reconcile Item",
     account: "Settings"
   }[state.page] || "Overview";
@@ -692,6 +699,7 @@ function renderCurrentPage() {
     case "intake": return intakePage();
     case "selection": return selectionPage();
     case "reconciliation": return reconciliationPage();
+    case "batch-invoice": return batchInvoicePage();
     case "account": return accountPage();
     default: return dashboardPage();
   }
@@ -939,8 +947,15 @@ function intakePage() {
           </div>
 
           <div class="field">
-            <label>Pack Dimension</label>
-            <input name="pack" id="intake-pack" value="${esc(draft.pack)}" placeholder="e.g. 5x2kg Packets">
+            <label>Number of Units *</label>
+            <input name="numberOfUnits" id="intake-number-units" type="number" min="1" step="1" value="${esc(draft.numberOfUnits || 1)}" required>
+          </div>
+          <div class="field">
+            <label>Package Type *</label>
+            <select name="packageTypeId" id="intake-package-type" required>
+              <option value="">Select package type</option>
+              ${state.packageTypes.map((p) => `<option value="${p.id}" ${String(draft.packageTypeId) === String(p.id) ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
+            </select>
           </div>
 
           <div class="field full">
@@ -978,41 +993,51 @@ function selectionPage() {
   const items = visibleItems();
   const filtered = items.filter((item) => {
     const q = (state.searchQuery || "").toLowerCase();
-    const matchesQuery =
-      !q ||
-      item.description?.toLowerCase().includes(q) ||
-      item.category?.toLowerCase().includes(q) ||
-      item.subcategory?.toLowerCase().includes(q) ||
-      item.location?.toLowerCase().includes(q) ||
-      item.notes?.toLowerCase().includes(q);
-    const matchesStatus = state.statusFilter === "all" || item.status === state.statusFilter;
-    return matchesQuery && matchesStatus;
+    const matchesQuery = !q || [item.description,item.category,item.subcategory,item.location,item.notes].some(v => String(v || "").toLowerCase().includes(q));
+    return matchesQuery && (state.statusFilter === "all" || item.status === state.statusFilter);
   });
-
+  const eligible = filtered.filter(item => item.status === "pending");
+  const selectedCount = state.selectedItemIds.length;
+  const allSelected = eligible.length > 0 && eligible.every(item => state.selectedItemIds.includes(item.id));
   return `
-    <div class="toolbar">
-      <div>
-        <div class="eyebrow">Inventory Queue</div>
-        <h2>Select Item to Reconcile</h2>
-      </div>
-      <button type="button" class="button primary" data-page="intake">＋ Add Item</button>
-    </div>
-
+    <div class="toolbar"><div><div class="eyebrow">Inventory Queue</div><h2>Select Item to Reconcile</h2></div><button type="button" class="button primary" data-page="intake">＋ Add Item</button></div>
     <div class="panel" style="padding:15px">
       <div class="filters" style="margin-bottom:14px">
         <input class="search" id="item-search" placeholder="Search items, subcategory, location, notes..." value="${esc(state.searchQuery)}">
-        <select id="status-filter" style="width:auto;min-width:140px">
-          <option value="all" ${state.statusFilter === "all" ? "selected" : ""}>All Statuses</option>
-          <option value="pending" ${state.statusFilter === "pending" ? "selected" : ""}>Pending Only</option>
-          <option value="finalized" ${state.statusFilter === "finalized" ? "selected" : ""}>Finalized Only</option>
-        </select>
+        <select id="status-filter" style="width:auto;min-width:140px"><option value="all" ${state.statusFilter==="all"?"selected":""}>All Statuses</option><option value="pending" ${state.statusFilter==="pending"?"selected":""}>Pending Only</option><option value="finalized" ${state.statusFilter==="finalized"?"selected":""}>Finalized Only</option></select>
       </div>
-
+      ${hasBusinessWideAccess() ? `
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;padding:10px;background:#f5f8f7;border:1px solid var(--line);border-radius:10px">
+          <label style="display:flex;align-items:center;gap:7px;margin-right:auto"><input type="checkbox" data-select-all ${allSelected?"checked":""} ${eligible.length?"":"disabled"}> Select all eligible</label>
+          ${selectedCount ? `<strong>${selectedCount} selected</strong><button class="button secondary" data-batch-action="individual">Reconcile Selected</button><button class="button primary" data-batch-action="single-invoice">Batch Reconcile to Single Invoice</button><button class="button secondary" data-batch-action="clear">Clear Selection</button>` : ""}
+        </div>` : ""}
       <div id="item-list-container">
-        ${filtered.length ? filtered.map(mobileItemRow).join("") : '<div class="empty">No inventory items match your search.</div>'}
+        ${filtered.length ? filtered.map(item => `<div style="display:flex;align-items:stretch;gap:8px">${hasBusinessWideAccess() && item.status==="pending" ? `<label style="display:flex;align-items:center;padding:0 4px"><input type="checkbox" data-select-item="${esc(item.id)}" ${state.selectedItemIds.includes(item.id)?"checked":""} aria-label="Select ${esc(item.description)}"></label>` : ""}<div style="flex:1;min-width:0">${mobileItemRow(item)}</div></div>`).join("") : '<div class="empty">No inventory items match your search.</div>'}
       </div>
-    </div>
-  `;
+    </div>`;
+}
+
+function batchInvoicePage() {
+  const selected=state.items.filter(item=>state.selectedItemIds.includes(item.id)&&item.status==="pending");
+  if(!selected.length)return selectionPage();
+  return `
+    <div class="panel"><div class="detail-header"><div><h2>Batch Reconcile to Single Invoice</h2><p>${selected.length} entries will be reconciled against one supplier bill.</p></div><button class="button secondary" data-page="selection">← Back</button></div>
+    <form id="batch-invoice-form">
+      <div class="section-title blue">Common Supplier Invoice</div><div class="form-grid">
+        <div class="field"><label>Invoice Date *</label><input name="invoiceDate" type="date" value="${todayDate()}" required></div>
+        <div class="field"><label>Invoice Number *</label><input name="invoiceNumber" required></div>
+        <div class="field"><label>Supplier *</label><input name="supplier" required></div>
+        <div class="field"><label>Purchase Method *</label><select name="purchaseMethod">${["Direct Supplier","Local Market","Online Marketplace","Wholesale Distributor"].map(x=>`<option>${x}</option>`).join("")}</select></div>
+      </div><div class="section-title amber">Invoice Lines & Physical Verification</div>
+      <p style="font-size:12px;color:var(--muted)">Enter the bill quantity, physically verified quantity and unit price for each item. Differences are posted as separate stock adjustments.</p>
+      ${selected.map((item,i)=>`<div class="payment-edit-card" style="margin-bottom:10px"><strong>${esc(item.description)}</strong><div style="font-size:11px;color:var(--muted);margin:3px 0 9px">Current stock: ${item.quantity} ${esc(item.unit)}</div><div class="form-grid">
+        <div class="field"><label>Invoice Quantity (${esc(item.unit)})</label><input name="invoiceQty-${i}" type="number" min="0.001" step="0.001" value="${item.quantity}" required></div>
+        <div class="field"><label>Verified Quantity (${esc(item.unit)})</label><input name="verifiedQty-${i}" type="number" min="0" step="0.001" value="${item.quantity}" required></div>
+        <div class="field"><label>Unit Price (₹)</label><input name="unitPrice-${i}" type="number" min="0" step="0.01" value="0" required></div>
+      </div></div>`).join("")}
+      <div class="field"><label>Invoice Notes</label><textarea name="notes"></textarea></div>
+      <div class="form-actions"><button type="button" class="button secondary" data-page="selection">Cancel</button><button type="submit" class="button primary">Save Invoice & Reconcile ${selected.length} Entries</button></div>
+    </form></div>`;
 }
 
 function reconciliationPage() {
@@ -1335,6 +1360,9 @@ function accountPage() {
     </div>
 
     ${isAdmin ? adminCategoriesPanel() : ""}
+    ${isAdmin ? `<div class="panel" style="margin-bottom:16px"><h3 style="margin-bottom:10px">Package Types (Admin Only)</h3>
+      ${state.packageTypes.map(p=>`<div class="movement-row"><strong>${esc(p.name)}</strong><div style="display:flex;gap:6px"><button class="button secondary" data-package-edit="${p.id}">Rename</button><button class="button danger" data-package-disable="${p.id}">Deactivate</button></div></div>`).join("")}
+      <form id="create-package-type-form" style="display:flex;gap:8px;margin-top:12px"><input name="name" placeholder="New package type" required maxlength="80"><button class="button primary" type="submit">Add</button></form></div>` : ""}
     ${isAdmin ? `
       <div class="panel">
         <h3 style="margin-bottom:12px">Team Accounts (Admin Only)</h3>
@@ -1754,6 +1782,9 @@ function bindEvents() {
     }
   });
 
+  document.querySelector("#create-package-type-form")?.addEventListener("submit",async e=>{e.preventDefault();try{const name=new FormData(e.target).get("name");await api("/package-types",{method:"POST",body:JSON.stringify({name})});await refreshAppData();render();showToast("Package type added");}catch(err){showError(err);}});
+  document.querySelectorAll("[data-package-edit]").forEach(btn=>btn.addEventListener("click",async()=>{const p=state.packageTypes.find(x=>String(x.id)===String(btn.dataset.packageEdit));const name=window.prompt("Rename package type",p?.name||"");if(!name?.trim())return;try{await api(`/package-types/${btn.dataset.packageEdit}`,{method:"PATCH",body:JSON.stringify({name:name.trim()})});await refreshAppData();render();}catch(err){showError(err);}}));
+  document.querySelectorAll("[data-package-disable]").forEach(btn=>btn.addEventListener("click",async()=>{if(!window.confirm("Deactivate this package type? Historical records will be preserved."))return;try{await api(`/package-types/${btn.dataset.packageDisable}`,{method:"DELETE"});await refreshAppData();render();}catch(err){showError(err);}}));
   document.querySelector("#create-user-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -1871,12 +1902,38 @@ function bindEvents() {
     });
   });
 
-  document.querySelectorAll("[data-reconcile]").forEach((btn) => {
-    btn.addEventListener("click", () => openReconciliationForItem(btn.dataset.reconcile));
+  document.querySelectorAll("[data-reconcile]").forEach((btn) => btn.addEventListener("click", () => openReconciliationForItem(btn.dataset.reconcile)));
+  document.querySelectorAll("[data-select-item]").forEach(el => el.addEventListener("change", () => {
+    const id=el.dataset.selectItem; state.selectedItemIds=el.checked?[...new Set([...state.selectedItemIds,id])]:state.selectedItemIds.filter(x=>x!==id); render();
+  }));
+  document.querySelector("[data-select-all]")?.addEventListener("change",e=>{
+    const q=(state.searchQuery||"").toLowerCase();
+    const ids=visibleItems().filter(item=>item.status==="pending"&&(!q||[item.description,item.category,item.subcategory,item.location,item.notes].some(v=>String(v||"").toLowerCase().includes(q)))).map(item=>item.id);
+    state.selectedItemIds=e.target.checked?[...new Set([...state.selectedItemIds,...ids])]:state.selectedItemIds.filter(id=>!ids.includes(id));render();
+  });
+  document.querySelectorAll("[data-batch-action]").forEach(btn=>btn.addEventListener("click",async()=>{
+    const action=btn.dataset.batchAction;
+    if(action==="clear"){state.selectedItemIds=[];render();return;}
+    const ids=state.selectedItemIds.filter(id=>state.items.some(item=>item.id===id&&item.status==="pending"));
+    if(!ids.length){state.selectedItemIds=[];render();return;}
+    if(action==="single-invoice"){state.page="batch-invoice";render();return;}
+    state.batchQueue=ids.slice();const first=state.batchQueue.shift();if(first)await openReconciliationForItem(first);
+  }));
+  document.querySelector("#batch-invoice-form")?.addEventListener("submit",async e=>{
+    e.preventDefault();const form=e.target;if(form.dataset.submitting==="true")return;form.dataset.submitting="true";
+    const submit=form.querySelector('button[type="submit"]');if(submit)submit.disabled=true;
+    try{
+      const data=Object.fromEntries(new FormData(form));
+      const selected=state.items.filter(item=>state.selectedItemIds.includes(item.id)&&item.status==="pending");
+      const lines=selected.map((item,i)=>({inventoryItemId:item.id,invoicedQuantity:Number(data[`invoiceQty-${i}`]),receivedQuantity:Number(data[`verifiedQty-${i}`]),unit:item.unit,unitPrice:Number(data[`unitPrice-${i}`]),verificationStatus:Math.abs(Number(data[`verifiedQty-${i}`])-item.quantity)<0.0001?"verified":"discrepancy"}));
+      const subtotal=round2(lines.reduce((sum,line)=>sum+line.invoicedQuantity*line.unitPrice,0));
+      await api("/invoices",{method:"POST",idempotencyKey:createIdempotencyKey(),body:JSON.stringify({invoiceNumber:String(data.invoiceNumber).trim(),invoiceDate:data.invoiceDate,supplier:String(data.supplier).trim(),purchaseMethod:data.purchaseMethod,subtotal,totalAmount:subtotal,status:"pending",notes:data.notes||null,lines,payments:[],finalizeItems:true})});
+      await refreshAppData();state.selectedItemIds=[];state.batchQueue=[];state.page="selection";render();showToast("Shared invoice saved and entries reconciled");
+    }catch(err){showError(err);}finally{form.dataset.submitting="false";if(submit)submit.disabled=false;}
   });
 
   // Intake bindings
-  ["#intake-date", "#intake-desc", "#intake-qty-input", "#intake-unit", "#intake-location", "#intake-pack", "#intake-notes", "#intake-subcategory-select"].forEach((sel) => {
+  ["#intake-date", "#intake-desc", "#intake-qty-input", "#intake-unit", "#intake-location", "#intake-number-units", "#intake-package-type", "#intake-notes", "#intake-subcategory-select"].forEach((sel) => {
     document.querySelector(sel)?.addEventListener("input", syncIntakeDraftFromDom);
     document.querySelector(sel)?.addEventListener("change", syncIntakeDraftFromDom);
   });
@@ -2051,7 +2108,8 @@ function bindEvents() {
       quantity: Number(data.quantity),
       unit: data.unit,
       location: data.location,
-      packDimension: data.pack ? data.pack.trim() : null,
+      numberOfUnits: Number(data.numberOfUnits),
+      packageTypeId: Number(data.packageTypeId),
       enteredAt: data.entered,
       image: state.intakeImage || null,
       notes: data.notes ? data.notes.trim() : null
@@ -2208,10 +2266,18 @@ function bindEvents() {
           idempotencyKey
         });
         await refreshAppData();
+        const completedId = state.selectedItem?.id;
         state.selectedDetail = null;
         state.reconcileDraft = null;
-        state.page = "selection";
-        render();
+        state.selectedItemIds = state.selectedItemIds.filter(id => id !== completedId);
+        if (state.batchQueue.length) {
+          const nextId = state.batchQueue.shift();
+          await openReconciliationForItem(nextId);
+        } else {
+          state.batchQueue = [];
+          state.page = "selection";
+          render();
+        }
         showToast(res.status === "reconciled" ? "Reconciliation completed" : "Invoice saved as pending");
       } catch (err) {
         if (err.isNetworkError) {
