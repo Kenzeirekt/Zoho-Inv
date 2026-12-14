@@ -22,7 +22,11 @@ function mapInventoryRow(row) {
     id: row.id, description: row.description, category: row.category,
     subcategory: row.subcategory, quantity: Number(row.quantity), unit: row.unit,
     location: row.location, pack_dimension: row.pack_dimension ?? null,
-    packDimension: row.pack_dimension ?? null, status: row.status,
+    packDimension: row.pack_dimension ?? null,
+    numberOfUnits: Number(row.number_of_units ?? 1),
+    packageTypeId: row.package_type_id ?? null,
+    packageTypeName: row.package_type_name_snapshot ?? null,
+    status: row.status,
     version: Number(row.version ?? 1), image: row.image ?? null, notes: row.notes ?? null,
     entered_at: row.entered_at, enteredAt: row.entered_at, created_by: row.created_by,
     createdBy: row.created_by, created_by_name: row.created_by_name ?? row.created_by,
@@ -406,6 +410,27 @@ export function createPostgresRepositories(pool) {
     }
   };
 
+  const packageTypes = {
+    async list({ activeOnly = true } = {}) {
+      const r = await query("SELECT id,name,is_active,created_at,updated_at FROM package_types WHERE ($1::boolean = false OR is_active = true) ORDER BY lower(name),id", [activeOnly]);
+      return r.rows.map(row => ({ id:Number(row.id), name:row.name, isActive:Boolean(row.is_active), createdAt:row.created_at, updatedAt:row.updated_at }));
+    },
+    async findActiveById(id) {
+      const r = await query("SELECT id,name,is_active FROM package_types WHERE id=$1 AND is_active=true", [Number(id)]);
+      const row=r.rows[0]; return row ? {id:Number(row.id),name:row.name,isActive:Boolean(row.is_active)} : null;
+    },
+    async create({name,createdBy=null}) {
+      try { const r=await query("INSERT INTO package_types(name,created_by) VALUES($1,$2) RETURNING id,name,is_active,created_at,updated_at",[String(name).trim(),createdBy]); const row=r.rows[0]; return {id:Number(row.id),name:row.name,isActive:Boolean(row.is_active),createdAt:row.created_at,updatedAt:row.updated_at}; }
+      catch(error) { if(isUniqueViolation(error)) throw new ConflictError("That package type already exists"); throw error; }
+    },
+    async update(id,{name}) {
+      try { const r=await query("UPDATE package_types SET name=$1,updated_at=now() WHERE id=$2 RETURNING id,name,is_active,created_at,updated_at",[String(name).trim(),Number(id)]); const row=r.rows[0]; return row?{id:Number(row.id),name:row.name,isActive:Boolean(row.is_active),createdAt:row.created_at,updatedAt:row.updated_at}:null; }
+      catch(error) { if(isUniqueViolation(error)) throw new ConflictError("That package type already exists"); throw error; }
+    },
+    async deactivate(id) {
+      const r=await query("UPDATE package_types SET is_active=false,updated_at=now() WHERE id=$1 RETURNING id,name,is_active",[Number(id)]); const row=r.rows[0]; return row?{id:Number(row.id),name:row.name,isActive:Boolean(row.is_active)}:null;
+    }
+  };
   const suppliers = {
     async list({ search = "", activeOnly = false } = {}) {
       const clean = String(search || "").trim();
@@ -490,7 +515,7 @@ export function createPostgresRepositories(pool) {
       const r = await query(`${INVENTORY_SELECT} WHERE i.id = $1`, [id]);
       return mapInventoryRow(r.rows[0]);
     },
-    async create({ id, description, category, subcategory, quantity = 0, unit, location, packDimension = null, status = "pending", image = null, notes = null, enteredAt, createdBy }) {
+    async create({ id, description, category, subcategory, quantity = 0, unit, location, packDimension = null, numberOfUnits = 1, packageTypeId = null, packageTypeName = null, status = "pending", image = null, notes = null, enteredAt, createdBy }) {
       const pair = await query(`
         SELECT c.catagoryid AS categoryid, sc.subcategoryid AS subcategoryid
         FROM categories c
@@ -501,10 +526,10 @@ export function createPostgresRepositories(pool) {
       if (!pair.rowCount) throw new ConflictError("Selected subcategory does not belong to the selected category");
       await query(`
         INSERT INTO inventory_items
-          (id, description, categoryid, subcategoryid, quantity, unit, location, pack_dimension,
+          (id, description, categoryid, subcategoryid, quantity, unit, location, pack_dimension, number_of_units, package_type_id, package_type_name_snapshot,
            status, version, image, notes, entered_at, created_by)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,$11,$12,$13)`,
-      [id, description, pair.rows[0].categoryid, pair.rows[0].subcategoryid, quantity, unit, location, packDimension || null, status, image || null, notes || null, enteredAt, createdBy]);
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,1,$13,$14,$15,$16)`,
+      [id, description, pair.rows[0].categoryid, pair.rows[0].subcategoryid, quantity, unit, location, packDimension || null, numberOfUnits, packageTypeId, packageTypeName || null, status, image || null, notes || null, enteredAt, createdBy]);
       return this.findById(id);
     },
     async updateDetails(id, fields) {
@@ -529,11 +554,14 @@ export function createPostgresRepositories(pool) {
         fields.image !== undefined ? fields.image : existing.image,
         fields.notes !== undefined ? fields.notes : existing.notes,
         id,
-        fields.expectedVersion !== undefined ? Number(fields.expectedVersion) : null
+        fields.expectedVersion !== undefined ? Number(fields.expectedVersion) : null,
+        fields.numberOfUnits !== undefined ? Number(fields.numberOfUnits) : null,
+        fields.packageTypeId !== undefined ? fields.packageTypeId : null,
+        fields.packageTypeName !== undefined ? fields.packageTypeName : null
       ];
       const r = await query(`
         UPDATE inventory_items SET description=$1, categoryid=$2, subcategoryid=$3, unit=$4,
-          location=$5, pack_dimension=$6, image=$7, notes=$8, version=version+1, updated_at=now()
+          location=$5, pack_dimension=$6, number_of_units=COALESCE($11,number_of_units), package_type_id=COALESCE($12,package_type_id), package_type_name_snapshot=COALESCE($13,package_type_name_snapshot), image=$7, notes=$8, version=version+1, updated_at=now()
         WHERE id=$9 AND ($10::integer IS NULL OR version=$10) RETURNING id`, values);
       if (!r.rowCount) {
         if (!(await this.findById(id))) return null;
