@@ -777,7 +777,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     // generic invoice update route may rewrite the original intake.
     const finalizedDetail = await apiReq(`/api/items/${createdFoodItemId}`, { headers: catAuth });
     assert.equal(finalizedDetail.status, 200);
-    assert.equal(finalizedDetail.json.item.status, "finalized");
+    assert.equal(finalizedDetail.json.item.status, "reconciled");
     const blockedMetadataEdit = await apiReq(`/api/items/${createdFoodItemId}`, {
       method: "PATCH",
       headers: mgrAuth,
@@ -1060,7 +1060,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     const catAuth = { Authorization: `Bearer ${categoryUserToken}` };
     const detail = await apiReq(`/api/items/${createdFoodItemId}`, { headers: catAuth });
     assert.equal(detail.status, 200);
-    assert.equal(detail.json.item.status, "finalized");
+    assert.equal(detail.json.item.status, "reconciled");
     assert.equal(detail.json.item.quantity, 10);
     assert.equal(detail.json.invoices.length, 2);
     assert.ok(detail.json.movements.length >= 6);
