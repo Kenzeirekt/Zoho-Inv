@@ -121,8 +121,11 @@ function isUniqueViolation(error) {
 }
 
 const USER_COLUMNS = "id, username, email, full_name, role, assigned_category, is_active, created_at";
-const INVENTORY_SELECT = `SELECT i.*, u.full_name AS created_by_name
-  FROM inventory_items i LEFT JOIN users u ON u.id = i.created_by`;
+const INVENTORY_SELECT = `SELECT i.*, c.name AS category, sc.name AS subcategory, u.full_name AS created_by_name
+  FROM inventory_items i
+  JOIN categories c ON c.catagoryid = i.categoryid
+  JOIN subcategories sc ON sc.subcategoryid = i.subcategoryid AND sc.catagoryid = i.categoryid
+  LEFT JOIN users u ON u.id = i.created_by`;
 const MOVEMENT_SELECT = `SELECT m.*, u.full_name AS created_by_name
   FROM stock_movements m LEFT JOIN users u ON u.id = m.created_by`;
 const INVOICE_SELECT = `SELECT pi.*, s.name AS supplier_name
@@ -252,51 +255,52 @@ export function createPostgresRepositories(pool) {
 
   const categories = {
     async exists(name) {
-      const r = await query("SELECT 1 FROM categories WHERE name = $1", [name]);
+      const r = await query("SELECT 1 FROM categories WHERE lower(trim(name)) = lower(trim($1)) LIMIT 1", [String(name || "").trim()]);
       return r.rowCount > 0;
     },
     async listSubcategoriesMap() {
-      const [cats, subs] = await Promise.all([
-        query("SELECT name FROM categories ORDER BY created_at ASC, name ASC"),
-        query("SELECT category_name, name FROM subcategories ORDER BY created_at ASC, id ASC")
-      ]);
+      const r = await query(`
+        SELECT c.name AS category_name, sc.name AS subcategory_name
+        FROM categories c
+        LEFT JOIN subcategories sc ON sc.catagoryid = c.catagoryid
+        ORDER BY c.created_at ASC, c.name ASC, sc.created_at ASC, sc.subcategoryid ASC`);
       const result = {};
-      for (const row of cats.rows) result[row.name] = [];
-      for (const row of subs.rows) {
+      for (const row of r.rows) {
         if (!result[row.category_name]) result[row.category_name] = [];
-        result[row.category_name].push(row.name);
+        if (row.subcategory_name) result[row.category_name].push(row.subcategory_name);
       }
       return result;
     },
     async findCanonicalSubcategory(categoryName, subcategoryName) {
-      const r = await query(
-        "SELECT name FROM subcategories WHERE category_name = $1 AND lower(name) = lower($2) LIMIT 1",
-        [String(categoryName || "").trim(), String(subcategoryName || "").trim()]
-      );
+      const r = await query(`
+        SELECT sc.name
+        FROM subcategories sc
+        JOIN categories c ON c.catagoryid = sc.catagoryid
+        WHERE lower(trim(c.name)) = lower(trim($1))
+          AND lower(trim(sc.name)) = lower(trim($2))
+        LIMIT 1`,
+      [String(categoryName || "").trim(), String(subcategoryName || "").trim()]);
       return r.rows[0]?.name ?? null;
     },
     async addSubcategory(categoryName, subcategoryName) {
       return transactionManager.runInTransaction(async () => {
         const category = String(categoryName || "").trim();
         const subcategory = String(subcategoryName || "").trim();
-        await query(
-          "INSERT INTO categories (name, description) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
-          [category, `${category} inventory category`]
-        );
-        const inserted = await query(
-          `INSERT INTO subcategories (id, category_name, name)
-           VALUES ($1, $2, $3)
-           ON CONFLICT DO NOTHING
-           RETURNING name`,
-          [`SUB-${randomUUID().slice(0, 8).toUpperCase()}`, category, subcategory]
-        );
+        const found = await query("SELECT catagoryid FROM categories WHERE lower(trim(name)) = lower(trim($1)) LIMIT 1", [category]);
+        if (!found.rowCount) throw new Error(`Unknown category: ${category}`);
+        const categoryId = found.rows[0].catagoryid;
+        const inserted = await query(`
+          INSERT INTO subcategories (catagoryid, name)
+          VALUES ($1, $2)
+          ON CONFLICT DO NOTHING
+          RETURNING name`, [categoryId, subcategory]);
         const canonical = inserted.rows[0] || (await query(
-          "SELECT name FROM subcategories WHERE category_name = $1 AND lower(name) = lower($2) LIMIT 1",
-          [category, subcategory]
+          "SELECT name FROM subcategories WHERE catagoryid = $1 AND lower(trim(name)) = lower(trim($2)) LIMIT 1",
+          [categoryId, subcategory]
         )).rows[0];
         const list = await query(
-          "SELECT name FROM subcategories WHERE category_name = $1 ORDER BY created_at ASC, id ASC",
-          [category]
+          "SELECT name FROM subcategories WHERE catagoryid = $1 ORDER BY created_at ASC, subcategoryid ASC",
+          [categoryId]
         );
         return {
           category, subcategories: list.rows.map((row) => row.name),
@@ -378,11 +382,11 @@ export function createPostgresRepositories(pool) {
       const pattern = `%${escapeLikePattern(clean)}%`;
       const r = await query(`
         ${INVENTORY_SELECT}
-        WHERE ($1 = '' OR i.description ILIKE $2 ESCAPE E'\\\\' OR i.category ILIKE $2 ESCAPE E'\\\\'
-          OR i.subcategory ILIKE $2 ESCAPE E'\\\\' OR i.location ILIKE $2 ESCAPE E'\\\\'
+        WHERE ($1 = '' OR i.description ILIKE $2 ESCAPE E'\\\\' OR c.name ILIKE $2 ESCAPE E'\\\\'
+          OR sc.name ILIKE $2 ESCAPE E'\\\\' OR i.location ILIKE $2 ESCAPE E'\\\\'
           OR COALESCE(i.notes, '') ILIKE $2 ESCAPE E'\\\\')
           AND ($3::text IS NULL OR i.status = $3)
-          AND ($4::text IS NULL OR i.category = $4)
+          AND ($4::text IS NULL OR c.name = $4)
         ORDER BY i.created_at DESC, i.id DESC`, [clean, pattern, status || null, category || null]);
       return r.rows.map(mapInventoryRow);
     },
@@ -391,21 +395,38 @@ export function createPostgresRepositories(pool) {
       return mapInventoryRow(r.rows[0]);
     },
     async create({ id, description, category, subcategory, quantity = 0, unit, location, packDimension = null, status = "pending", image = null, notes = null, enteredAt, createdBy }) {
+      const pair = await query(`
+        SELECT c.catagoryid AS categoryid, sc.subcategoryid AS subcategoryid
+        FROM categories c
+        JOIN subcategories sc ON sc.catagoryid = c.catagoryid
+        WHERE lower(trim(c.name)) = lower(trim($1))
+          AND lower(trim(sc.name)) = lower(trim($2))
+        LIMIT 1`, [category, subcategory]);
+      if (!pair.rowCount) throw new ConflictError("Selected subcategory does not belong to the selected category");
       await query(`
         INSERT INTO inventory_items
-          (id, description, category, subcategory, quantity, unit, location, pack_dimension,
+          (id, description, categoryid, subcategoryid, quantity, unit, location, pack_dimension,
            status, version, image, notes, entered_at, created_by)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,$11,$12,$13)`,
-      [id, description, category, subcategory, quantity, unit, location, packDimension || null, status, image || null, notes || null, enteredAt, createdBy]);
+      [id, description, pair.rows[0].categoryid, pair.rows[0].subcategoryid, quantity, unit, location, packDimension || null, status, image || null, notes || null, enteredAt, createdBy]);
       return this.findById(id);
     },
     async updateDetails(id, fields) {
       const existing = await this.findById(id);
       if (!existing) return null;
+      const nextCategory = fields.category !== undefined ? fields.category : existing.category;
+      const nextSubcategory = fields.subcategory !== undefined ? fields.subcategory : existing.subcategory;
+      const pair = await query(`
+        SELECT c.catagoryid AS categoryid, sc.subcategoryid AS subcategoryid
+        FROM categories c
+        JOIN subcategories sc ON sc.catagoryid = c.catagoryid
+        WHERE lower(trim(c.name)) = lower(trim($1))
+          AND lower(trim(sc.name)) = lower(trim($2))
+        LIMIT 1`, [nextCategory, nextSubcategory]);
+      if (!pair.rowCount) throw new ConflictError("Selected subcategory does not belong to the selected category");
       const values = [
         fields.description !== undefined ? fields.description : existing.description,
-        fields.category !== undefined ? fields.category : existing.category,
-        fields.subcategory !== undefined ? fields.subcategory : existing.subcategory,
+        pair.rows[0].categoryid, pair.rows[0].subcategoryid,
         fields.unit !== undefined ? fields.unit : existing.unit,
         fields.location !== undefined ? fields.location : existing.location,
         fields.packDimension !== undefined ? fields.packDimension : existing.packDimension,
@@ -415,7 +436,7 @@ export function createPostgresRepositories(pool) {
         fields.expectedVersion !== undefined ? Number(fields.expectedVersion) : null
       ];
       const r = await query(`
-        UPDATE inventory_items SET description=$1, category=$2, subcategory=$3, unit=$4,
+        UPDATE inventory_items SET description=$1, categoryid=$2, subcategoryid=$3, unit=$4,
           location=$5, pack_dimension=$6, image=$7, notes=$8, version=version+1, updated_at=now()
         WHERE id=$9 AND ($10::integer IS NULL OR version=$10) RETURNING id`, values);
       if (!r.rowCount) {
