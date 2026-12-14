@@ -275,6 +275,31 @@ const itemSchema = z.object({
   notes: z.string().trim().max(1000).optional().nullable()
 });
 
+const invoiceIntakeCreateSchema = z.object({
+  intakeDate: z.string().date(),
+  supplierName: z.string().trim().max(160).optional().nullable(),
+  billImage: z.string().min(1).refine(isSafeImageValue, {
+    message: "Bill image must be a valid image data URL or supported storage URL"
+  })
+});
+
+const invoiceIntakeReconcileSchema = z.object({
+  invoiceNumber: z.string().trim().min(1).max(80),
+  invoiceDate: z.string().date(),
+  purchaseMethod: z.string().trim().min(1).max(40),
+  subtotal: z.number().finite().nonnegative(),
+  discount: z.number().finite().nonnegative().default(0),
+  taxAmount: z.number().finite().nonnegative().default(0),
+  otherCharges: z.number().finite().nonnegative().default(0),
+  totalAmount: z.number().finite().nonnegative(),
+  payments: z.array(paymentEntrySchema).max(50).default([]),
+  notes: z.string().trim().max(1000).optional().nullable()
+}).refine((v) => Math.abs(v.totalAmount - (v.subtotal - v.discount + v.taxAmount + v.otherCharges)) <= 0.01, {
+  message: "Total amount does not match subtotal, discount, tax and other charges"
+}).refine((v) => v.payments.reduce((sum,p)=>sum+Number(p.amount||0),0) <= v.totalAmount + 0.01, {
+  message: "Payments cannot exceed the total invoice amount"
+});
+
 const itemMetadataUpdateSchema = z.object({
   description: z.string().trim().min(1).max(300).optional(),
   category: z.string().trim().min(1).max(80).optional(),
@@ -1043,6 +1068,65 @@ async function handleSupplierUpdate(req, res, next) {
 
 app.put("/api/suppliers/:id", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), handleSupplierUpdate);
 app.patch("/api/suppliers/:id", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), handleSupplierUpdate);
+
+// Standalone bill intake queue (separate from item-linked purchase invoices)
+app.get("/api/invoice-intakes", requireAuth, async (req,res,next)=>{
+  try {
+    const rows=await repositories.purchaseInvoices.listInvoiceIntakes({
+      status:req.query.status?String(req.query.status):null,
+      search:String(req.query.search||"")
+    });
+    const decorated=await Promise.all(rows.map(async row=>({
+      ...row,
+      billImageUrl:await mediaStorage.resolveItemImageUrl(row.billImagePath).catch(()=>null)
+    })));
+    res.json(decorated);
+  } catch(err){next(err);}
+});
+
+app.get("/api/invoice-intakes/:id", requireAuth, async (req,res,next)=>{
+  try {
+    const row=await repositories.purchaseInvoices.findInvoiceIntakeById(req.params.id);
+    if(!row)throw new NotFoundError("Invoice intake not found");
+    row.billImageUrl=await mediaStorage.resolveItemImageUrl(row.billImagePath).catch(()=>null);
+    res.json(row);
+  } catch(err){next(err);}
+});
+
+app.post("/api/invoice-intakes", requireAuth, async (req,res,next)=>{
+  try {
+    const parsed=invoiceIntakeCreateSchema.safeParse(req.body);
+    if(!parsed.success)return res.status(400).json({error:"Invalid invoice intake",details:parsed.error.flatten()});
+    const id=`IINT-${randomUUID().slice(0,10).toUpperCase()}`;
+    const billImagePath=await mediaStorage.persistInvoiceImage(parsed.data.billImage,id);
+    const created=await repositories.purchaseInvoices.createInvoiceIntake({
+      id,intakeDate:parsed.data.intakeDate,supplierName:parsed.data.supplierName || null,
+      billImagePath,createdBy:req.user.id
+    });
+    await auditService.recordStrict({user:req.user,operationType:"INVOICE_INTAKE_CREATE",entityType:"invoice_intake",entityId:id,newValue:{...created,billImagePath:"[private storage object]"},ipAddress:getClientIp(req)});
+    created.billImageUrl=await mediaStorage.resolveItemImageUrl(created.billImagePath).catch(()=>null);
+    res.status(201).json(created);
+  } catch(err){next(err);}
+});
+
+app.put("/api/invoice-intakes/:id/reconcile", requireAuth, requireRole(ROLES.ADMIN,ROLES.MANAGER), async (req,res,next)=>{
+  try {
+    const parsed=invoiceIntakeReconcileSchema.safeParse(req.body);
+    if(!parsed.success)return res.status(400).json({error:"Invalid invoice reconciliation",details:parsed.error.flatten()});
+    const d=parsed.data;
+    const totalPaid=round2(d.payments.reduce((sum,p)=>sum+Number(p.amount||0),0));
+    const totalAmount=round2(d.subtotal-d.discount+d.taxAmount+d.otherCharges);
+    if(totalPaid-totalAmount>0.01)throw new ValidationError("Payments cannot exceed invoice total");
+    const previous=await repositories.purchaseInvoices.findInvoiceIntakeById(req.params.id);
+    if(!previous)throw new NotFoundError("Invoice intake not found");
+    const result=await repositories.purchaseInvoices.reconcileInvoiceIntake(req.params.id,{
+      ...d,totalAmount,payments:d.payments
+    },req.user.id);
+    await auditService.recordStrict({user:req.user,operationType:"INVOICE_INTAKE_RECONCILE",entityType:"invoice_intake",entityId:req.params.id,previousValue:previous,newValue:result,ipAddress:getClientIp(req)});
+    result.billImageUrl=await mediaStorage.resolveItemImageUrl(result.billImagePath).catch(()=>null);
+    res.json(result);
+  } catch(err){next(err);}
+});
 
 // Multi-line Purchase Invoices & Payments API
 app.get("/api/invoices", requireAuth, async (req, res, next) => {
