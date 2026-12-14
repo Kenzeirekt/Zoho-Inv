@@ -199,7 +199,7 @@ export function createInventoryService(repos, stockMovementService, mediaStorage
       if (!canAccessCategory(user, nextCategory)) {
         throw new ForbiddenError(`Access denied for category '${nextCategory}'`);
       }
-      if (existing.status === "finalized") {
+      if (existing.status === "finalized" || existing.status === "reconciled") {
         throw new ConflictError(
           "This intake has been finalized and its original item details cannot be edited. Record a separate stock adjustment with a reason if a quantity correction is needed."
         );
