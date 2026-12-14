@@ -265,6 +265,8 @@ const itemSchema = z.object({
   location: z.string().trim().min(1).max(100),
   packDimension: z.string().trim().max(120).optional().nullable(),
   pack: z.string().trim().max(120).optional().nullable(),
+  numberOfUnits: z.number().finite().positive().default(1),
+  packageTypeId: z.number().int().positive().optional(),
   enteredAt: z.string().date(),
   createdBy: z.string().trim().min(1).max(100).optional(),
   image: z.string().optional().nullable().refine(isSafeImageValue, {
@@ -385,6 +387,7 @@ const createInvoiceSchema = z.object({
   notes: z.string().trim().max(1000).optional().nullable(),
   receiveIntoStock: z.boolean().optional(),
   lines: z.array(invoiceLineSchema).min(1).max(200),
+  finalizeItems: z.boolean().optional(),
   payments: z.array(paymentEntrySchema).max(50).default([])
 }).refine((val) => Boolean(val.supplierId || val.supplier), {
   message: "Either supplierId or supplier name is required"
@@ -923,6 +926,48 @@ app.post("/api/subcategories", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAG
   } catch (err) {
     next(err);
   }
+});
+
+// Package Type Master Data
+app.get("/api/package-types", requireAuth, async (req, res, next) => {
+  try { res.json(await repositories.packageTypes.list({ activeOnly: req.query.activeOnly !== "false" })); }
+  catch (err) { next(err); }
+});
+app.post("/api/package-types", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const name = String(req.body?.name || "").trim();
+    if (!name || name.length > 80) throw new ValidationError("Package type name must be between 1 and 80 characters");
+    const saved = await repositories.transactionManager.runInTransaction(async () => {
+      const row = await repositories.packageTypes.create({ name, createdBy: req.user.id });
+      await auditService.recordStrict({ user: req.user, operationType: "PACKAGE_TYPE_CREATE", entityType: "package_type", entityId: String(row.id), newValue: row, ipAddress: getClientIp(req) });
+      return row;
+    });
+    res.status(201).json(saved);
+  } catch (err) { next(err); }
+});
+app.patch("/api/package-types/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const name = String(req.body?.name || "").trim();
+    if (!name || name.length > 80) throw new ValidationError("Package type name must be between 1 and 80 characters");
+    const saved = await repositories.transactionManager.runInTransaction(async () => {
+      const row = await repositories.packageTypes.update(req.params.id, { name });
+      if (!row) throw new NotFoundError("Package type not found");
+      await auditService.recordStrict({ user: req.user, operationType: "PACKAGE_TYPE_UPDATE", entityType: "package_type", entityId: String(row.id), newValue: row, ipAddress: getClientIp(req) });
+      return row;
+    });
+    res.json(saved);
+  } catch (err) { next(err); }
+});
+app.delete("/api/package-types/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const saved = await repositories.transactionManager.runInTransaction(async () => {
+      const row = await repositories.packageTypes.deactivate(req.params.id);
+      if (!row) throw new NotFoundError("Package type not found");
+      await auditService.recordStrict({ user: req.user, operationType: "PACKAGE_TYPE_DEACTIVATE", entityType: "package_type", entityId: String(row.id), newValue: row, ipAddress: getClientIp(req) });
+      return row;
+    });
+    res.json(saved);
+  } catch (err) { next(err); }
 });
 
 // Suppliers API
@@ -1603,7 +1648,7 @@ app.post("/api/movements/:id/reverse", requireAuth, async (req, res, next) => {
 });
 
 // Single-Item Reconciliation Compatibility Routes
-app.post("/api/items/:id/reconciliation", requireAuth, async (req, res, next) => {
+app.post("/api/items/:id/reconciliation", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), async (req, res, next) => {
   try {
     const parsed = reconciliationSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1675,8 +1720,8 @@ async function handleUpdateReconciliation(req, res, next) {
   }
 }
 
-app.put("/api/items/:id/reconciliation", requireAuth, handleUpdateReconciliation);
-app.patch("/api/items/:id/reconciliation", requireAuth, handleUpdateReconciliation);
+app.put("/api/items/:id/reconciliation", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), handleUpdateReconciliation);
+app.patch("/api/items/:id/reconciliation", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), handleUpdateReconciliation);
 
 // Serve static frontend assets
 const staticDir = existsSync(webDistPath) ? webDistPath : webSrcPath;
