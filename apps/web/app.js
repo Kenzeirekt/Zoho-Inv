@@ -45,6 +45,7 @@ const state = {
   authToken: null,
   user: null,
   usersList: [],
+  categories: [],
   page: "dashboard",
   items: [],
   selectedItem: null,
@@ -191,6 +192,7 @@ function clearUserSessionState({ clearOfflineCaches = false } = {}) {
   state.user = null;
   state.items = [];
   state.usersList = [];
+  state.categories = [];
   state.selectedItem = null;
   state.selectedDetail = null;
   state.reconcileDraft = null;
@@ -379,9 +381,10 @@ async function refreshAppData() {
   const cachedItemsKey = getCachedItemsStorageKey(userId);
   const cachedSubKey = getCachedSubcategoriesStorageKey(userId);
   try {
-    const [items, subs] = await Promise.all([
+    const [items, subs, categories] = await Promise.all([
       api("/items"),
-      api("/subcategories").catch(() => null)
+      api("/subcategories").catch(() => null),
+      api("/categories").catch(() => null)
     ]);
     state.items = items;
     if (cachedItemsKey) writeJsonStorage(cachedItemsKey, items);
@@ -389,6 +392,7 @@ async function refreshAppData() {
       state.subcategories = subs;
       if (cachedSubKey) writeJsonStorage(cachedSubKey, subs);
     }
+    if (categories) state.categories = categories;
     if (isAdminUser()) {
       state.usersList = await api("/users").catch(() => []);
     } else {
@@ -523,7 +527,7 @@ function renderMobileShell(pendingCount) {
     intake: "Stock Intake",
     selection: `Reconciliation (${pendingCount})`,
     reconciliation: state.reconcileDraft?.hasExistingInvoice ? "Invoice & Audit" : "Reconcile Item",
-    account: "Account & Sync"
+    account: "Settings"
   }[state.page] || "Overview";
 
   const firstName = (state.user.fullName || state.user.username || "Account").split(" ")[0];
@@ -549,7 +553,7 @@ function renderMobileShell(pendingCount) {
             </div>
           </div>
           <div class="mobile-topbar-actions">
-            <button type="button" class="user-chip-btn" data-page="account" title="Account and Sync Settings">
+            <button type="button" class="user-chip-btn" data-page="account" title="Settings">
               <span>${esc(firstName)}${esc(queueBadge)}</span>
             </button>
             ${state.page !== "intake" ? `<button type="button" class="button secondary" style="min-height:32px;padding:4px 10px;font-size:11px" data-page="intake">＋ Add</button>` : ""}
@@ -583,6 +587,10 @@ function renderMobileShell(pendingCount) {
             <span class="tab-icon">☷</span>
             <span class="tab-label">Queue</span>
             ${pendingCount > 0 ? `<span class="tab-badge">${pendingCount}</span>` : ""}
+          </button>
+          <button type="button" class="tab-item ${state.page === "account" ? "active" : ""}" data-page="account">
+            <span class="tab-icon">⚙</span>
+            <span class="tab-label">Settings</span>
           </button>
         </nav>
 
@@ -1205,6 +1213,70 @@ function reconciliationPage() {
   `;
 }
 
+function adminCategoriesPanel() {
+  if (!isAdminUser()) return "";
+  const categories = state.categories || [];
+  return `
+    <div class="panel" style="margin-bottom:16px">
+      <div class="detail-header" style="margin-bottom:12px">
+        <div>
+          <h3>Admin Panel · Categories</h3>
+          <p style="font-size:12px;color:var(--muted)">Manage the live category and subcategory master data.</p>
+        </div>
+        <span class="badge reconciled">Admin only</span>
+      </div>
+      <form id="create-category-form" class="form-grid" style="margin-bottom:16px">
+        <div class="field">
+          <label>New category name *</label>
+          <input name="categoryName" maxlength="80" required placeholder="e.g. Front Office Supplies" />
+        </div>
+        <div class="field">
+          <label>Description</label>
+          <input name="categoryDescription" maxlength="500" placeholder="Optional description" />
+        </div>
+        <div class="field full" style="display:flex;justify-content:flex-end">
+          <button type="submit" class="button primary">＋ Add Category</button>
+        </div>
+      </form>
+      <div style="display:grid;gap:12px">
+        ${categories.length ? categories.map((category) => `
+          <section class="category-admin-card" style="border:1px solid var(--line);border-radius:12px;padding:14px;background:#fbfdfc">
+            <form data-category-update-form="${esc(category.id)}" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;align-items:end">
+              <div class="field">
+                <label>Category name</label>
+                <input name="categoryName" maxlength="80" required value="${esc(category.name)}" />
+              </div>
+              <div class="field">
+                <label>Description</label>
+                <input name="categoryDescription" maxlength="500" value="${esc(category.description || "")}" />
+              </div>
+              <div style="display:flex;gap:7px;flex-wrap:wrap">
+                <button type="submit" class="button secondary">Save Category</button>
+                <button type="button" class="button danger" data-delete-category="${esc(category.id)}" data-category-label="${esc(category.name)}">Delete</button>
+              </div>
+            </form>
+            <div style="margin:13px 0 8px;font-size:12px;font-weight:700;color:var(--muted)">SUBCATEGORIES · ${category.subcategories.length}</div>
+            <form data-subcategory-create-form="${esc(category.name)}" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+              <input name="subcategoryName" maxlength="100" required placeholder="New subcategory name" style="flex:1;min-width:180px" />
+              <button type="submit" class="button secondary">＋ Add</button>
+            </form>
+            <div style="display:grid;gap:7px">
+              ${category.subcategories.map((subcategory) => `
+                <form data-subcategory-update-form="${esc(subcategory.id)}" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <input name="subcategoryName" maxlength="100" required value="${esc(subcategory.name)}" style="flex:1;min-width:160px" />
+                  <button type="submit" class="button secondary" style="min-height:36px;padding:7px 10px">Save</button>
+                  <button type="button" class="button danger" style="min-height:36px;padding:7px 10px" data-delete-subcategory="${esc(subcategory.id)}" data-subcategory-label="${esc(subcategory.name)}">Delete</button>
+                </form>
+              `).join("")}
+            </div>
+          </section>
+        `).join("") : '<div class="empty">No categories exist yet. Add your first category above.</div>'}
+      </div>
+      <p style="margin-top:12px;font-size:11.5px;color:var(--muted)">Deletion is blocked when inventory items or team assignments still reference a category or subcategory. All changes are audited.</p>
+    </div>
+  `;
+}
+
 function accountPage() {
   const isAdmin = isAdminUser();
   const roleLabel = isAdmin
@@ -1261,6 +1333,7 @@ function accountPage() {
       `).join("")}
     </div>
 
+    ${isAdmin ? adminCategoriesPanel() : ""}
     ${isAdmin ? `
       <div class="panel">
         <h3 style="margin-bottom:12px">Team Accounts (Admin Only)</h3>
