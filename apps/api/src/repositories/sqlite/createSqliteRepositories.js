@@ -384,6 +384,7 @@ export function createSqliteRepositories(db) {
           db.prepare("INSERT INTO categories (name, description) VALUES (?, ?)").run(nextName, nextDescription || null);
           db.prepare("UPDATE subcategories SET category_name = ? WHERE category_name = ?").run(nextName, oldName);
           db.prepare("UPDATE inventory_items SET category = ? WHERE category = ?").run(nextName, oldName);
+          db.prepare("UPDATE users SET assigned_category = ? WHERE assigned_category = ?").run(nextName, oldName);
           db.prepare("DELETE FROM categories WHERE name = ?").run(oldName);
         } else {
           db.prepare("UPDATE categories SET description = ? WHERE name = ?").run(nextDescription || null, oldName);
@@ -397,7 +398,8 @@ export function createSqliteRepositories(db) {
         const existing = db.prepare("SELECT name, description FROM categories WHERE name = ?").get(name);
         if (!existing) return null;
         const usage = db.prepare("SELECT COUNT(*) AS count FROM inventory_items WHERE category = ?").get(name)?.count || 0;
-        if (Number(usage) > 0) throw new ConflictError("This category is already used by inventory items and cannot be deleted.");
+        const assignments = db.prepare("SELECT COUNT(*) AS count FROM users WHERE assigned_category = ?").get(name)?.count || 0;
+        if (Number(usage) > 0 || Number(assignments) > 0) throw new ConflictError("This category is still referenced by inventory items or team accounts and cannot be deleted.");
         db.prepare("DELETE FROM subcategories WHERE category_name = ?").run(name);
         db.prepare("DELETE FROM categories WHERE name = ?").run(name);
         return { id: name, ...existing };
