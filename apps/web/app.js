@@ -770,7 +770,7 @@ function mobileItemRow(item) {
 function intakePage() {
   const draft = state.intakeDraft;
   const canSelectAnyCategory = hasBusinessWideAccess();
-  const canManageCatalog = isAdminUser();
+  const canManageCatalog = hasBusinessWideAccess();
   const categoryOptions = canSelectAnyCategory
     ? Object.keys(state.subcategories)
     : [state.user.assignedCategory || state.intakeCategory];
