@@ -149,7 +149,7 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     const migrations = db.prepare("SELECT version FROM schema_migrations ORDER BY version").all();
     assert.deepEqual(
       migrations.map((m) => m.version),
-      [1, 2, 3, 4, 5, 6]
+      [1, 2, 3, 4, 5, 6, 7]
     );
     const tables = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
