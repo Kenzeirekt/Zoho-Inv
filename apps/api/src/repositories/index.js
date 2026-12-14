@@ -105,6 +105,7 @@ const NAMESPACES = [
   "categories",
   "suppliers",
   "inventory",
+  "packageTypes",
   "stockMovements",
   "purchaseInvoices",
   "idempotency",
