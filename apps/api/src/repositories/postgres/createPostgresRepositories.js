@@ -27,6 +27,8 @@ function mapInventoryRow(row) {
     packageTypeId: row.package_type_id ?? null,
     packageTypeName: row.package_type_name_snapshot ?? null,
     status: row.status,
+    reconciledAt: row.reconciled_at ?? null,
+    reconciled_at: row.reconciled_at ?? null,
     version: Number(row.version ?? 1), image: row.image ?? null, notes: row.notes ?? null,
     entered_at: row.entered_at, enteredAt: row.entered_at, created_by: row.created_by,
     createdBy: row.created_by, created_by_name: row.created_by_name ?? row.created_by,
@@ -572,6 +574,7 @@ export function createPostgresRepositories(pool) {
     async setQuantityAndStatus(id, { quantity, status, expectedQuantity = undefined, expectedVersion = undefined }) {
       const r = await query(`
         UPDATE inventory_items SET quantity=$1, status=COALESCE($2,status),
+          reconciled_at=CASE WHEN $2='reconciled' THEN COALESCE(reconciled_at,now()) ELSE reconciled_at END,
           version=version+1, updated_at=now()
         WHERE id=$3
           AND ($4::double precision IS NULL OR abs(quantity-$4) < 0.0001)
