@@ -59,6 +59,12 @@ const state = {
   payments: [],
   batchInvoiceDraft: null,
   batchPayments: [],
+  queueTab: "items",
+  invoiceIntakes: [],
+  invoiceBillImage: null,
+  selectedInvoiceIntake: null,
+  invoiceIntakeDraft: null,
+  invoiceIntakePayments: [],
   searchQuery: "",
   statusFilter: "all",
   subcategories: JSON.parse(JSON.stringify(DEFAULT_SUBCATEGORIES)),
@@ -388,10 +394,11 @@ async function refreshAppData() {
   const cachedItemsKey = getCachedItemsStorageKey(userId);
   const cachedSubKey = getCachedSubcategoriesStorageKey(userId);
   try {
-    const [items, subs, categories, packageTypes] = await Promise.all([
-      api("/items"), api("/subcategories").catch(() => null), api("/categories").catch(() => null), api("/package-types").catch(() => [])
+    const [items, subs, categories, packageTypes, invoiceIntakes] = await Promise.all([
+      api("/items"), api("/subcategories").catch(() => null), api("/categories").catch(() => null), api("/package-types").catch(() => []), api("/invoice-intakes").catch(() => [])
     ]);
     state.items = items;
+    state.invoiceIntakes = Array.isArray(invoiceIntakes) ? invoiceIntakes : [];
     if (cachedItemsKey) writeJsonStorage(cachedItemsKey, items);
     if (subs) {
       state.subcategories = subs;
@@ -532,8 +539,11 @@ function renderMobileShell(pendingCount) {
 
   const pageTitle = {
     dashboard: "Overview",
-    intake: "Stock Intake",
-    selection: `Reconciliation (${pendingCount})`,
+    intake: "Inventory Intake",
+    "bulk-intake": "Bulk Intake",
+    selection: `Queue (${pendingCount})`,
+    inventory: "Inventory",
+    "invoice-reconciliation": "Invoice Reconciliation",
     "batch-invoice": "Batch Reconcile to Single Invoice",
     reconciliation: state.reconcileDraft?.hasExistingInvoice ? "Invoice & Audit" : "Reconcile Item",
     account: "Settings"
@@ -584,23 +594,12 @@ function renderMobileShell(pendingCount) {
         </div>
 
         <nav class="mobile-tab-bar">
-          <button type="button" class="tab-item ${state.page === "dashboard" ? "active" : ""}" data-page="dashboard">
-            <span class="tab-icon">⌂</span>
-            <span class="tab-label">Home</span>
-          </button>
-          <button type="button" class="tab-item ${state.page === "intake" ? "active" : ""}" data-page="intake">
-            <span class="tab-icon">＋</span>
-            <span class="tab-label">Intake</span>
-          </button>
-          <button type="button" class="tab-item ${state.page === "selection" || state.page === "reconciliation" ? "active" : ""}" data-page="selection">
-            <span class="tab-icon">☷</span>
-            <span class="tab-label">Queue</span>
-            ${pendingCount > 0 ? `<span class="tab-badge">${pendingCount}</span>` : ""}
-          </button>
-          <button type="button" class="tab-item ${state.page === "account" ? "active" : ""}" data-page="account">
-            <span class="tab-icon">⚙</span>
-            <span class="tab-label">Settings</span>
-          </button>
+          <button type="button" class="tab-item ${state.page === "dashboard" ? "active" : ""}" data-page="dashboard"><span class="tab-icon">⌂</span><span class="tab-label">Home</span></button>
+          <button type="button" class="tab-item ${state.page === "intake" ? "active" : ""}" data-page="intake"><span class="tab-icon">＋</span><span class="tab-label">Inventory Intake</span></button>
+          <button type="button" class="tab-item ${state.page === "bulk-intake" || state.page === "invoice-intake" ? "active" : ""}" data-page="bulk-intake"><span class="tab-icon">▤</span><span class="tab-label">Bulk Intake</span></button>
+          <button type="button" class="tab-item ${state.page === "selection" || state.page === "reconciliation" || state.page === "batch-invoice" || state.page === "invoice-reconciliation" ? "active" : ""}" data-page="selection"><span class="tab-icon">☷</span><span class="tab-label">Queue</span>${pendingCount > 0 ? `<span class="tab-badge">${pendingCount}</span>` : ""}</button>
+          <button type="button" class="tab-item ${state.page === "inventory" ? "active" : ""}" data-page="inventory"><span class="tab-icon">▦</span><span class="tab-label">Inventory</span></button>
+          <button type="button" class="tab-item ${state.page === "account" ? "active" : ""}" data-page="account"><span class="tab-icon">⚙</span><span class="tab-label">Settings</span></button>
         </nav>
 
         <div class="phone-home-indicator"></div>
@@ -699,9 +698,13 @@ function renderCurrentPage() {
   switch (state.page) {
     case "dashboard": return dashboardPage();
     case "intake": return intakePage();
+    case "bulk-intake": return bulkIntakePage();
+    case "invoice-intake": return invoiceIntakePage();
     case "selection": return selectionPage();
     case "reconciliation": return reconciliationPage();
     case "batch-invoice": return batchInvoicePage();
+    case "inventory": return inventoryPage();
+    case "invoice-reconciliation": return invoiceIntakeReconciliationPage();
     case "account": return accountPage();
     default: return dashboardPage();
   }
