@@ -1021,7 +1021,7 @@ function invoiceIntakePage() {
         <div class="form-grid">
           <div class="field"><label>Intake Date *</label><input type="date" name="intakeDate" value="\${todayDate()}" required></div>
           <div class="field"><label>Supplier / Vendor</label><input name="supplierName" maxlength="160" placeholder="Optional supplier name"></div>
-          <div class="field full"><label>Bill Image *</label><input id="invoice-bill-image" type="file" accept="image/*" capture="environment" required><small style="color:var(--muted)">Take a photo with your camera or choose an existing image from your gallery. Maximum 5 MB.</small></div>
+          <div class="field full"><label>Bill Image *</label><input id="invoice-bill-image" type="file" accept="image/*"><small style="color:var(--muted)">Take a photo with your camera or choose an existing image from your gallery. Maximum 5 MB.</small></div>
         </div>
         \${state.invoiceBillImage?\`<div style="margin-top:12px"><img src="\${state.invoiceBillImage}" alt="Bill preview" style="max-width:100%;max-height:360px;object-fit:contain;border:1px solid var(--line);border-radius:10px"><button type="button" class="button secondary" id="remove-invoice-bill" style="margin-top:8px">Remove image</button></div>\`:""}
         <div class="form-actions"><button type="button" class="button secondary" data-page="bulk-intake">Cancel</button><button type="submit" class="button primary" \${state.invoiceBillImage?"":"disabled"}>Save Invoice Intake</button></div>
