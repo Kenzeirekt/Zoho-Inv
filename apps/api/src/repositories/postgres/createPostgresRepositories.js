@@ -300,6 +300,9 @@ export function createPostgresRepositories(pool) {
           "UPDATE categories SET name = $1, description = $2 WHERE catagoryid = $3 RETURNING catagoryid AS id, name, description, created_at",
           [name, description || null, Number(id)]
         );
+        if (name !== existing.name) {
+          await query("UPDATE users SET assigned_category = $1 WHERE assigned_category = $2", [name, existing.name]);
+        }
         return { ...r.rows[0], createdAt: r.rows[0].created_at };
       } catch (error) {
         if (isUniqueViolation(error)) throw new ConflictError(`Category '${name}' already exists`);
@@ -311,8 +314,9 @@ export function createPostgresRepositories(pool) {
       const found = await query("SELECT catagoryid AS id, name, description FROM categories WHERE catagoryid = $1", [categoryId]);
       if (!found.rowCount) return null;
       const usage = await query("SELECT COUNT(*)::int AS count FROM inventory_items WHERE categoryid = $1", [categoryId]);
-      if (Number(usage.rows[0]?.count || 0) > 0) {
-        throw new ConflictError("This category is already used by inventory items and cannot be deleted.");
+      const assignments = await query("SELECT COUNT(*)::int AS count FROM users WHERE assigned_category = $1", [found.rows[0].name]);
+      if (Number(usage.rows[0]?.count || 0) > 0 || Number(assignments.rows[0]?.count || 0) > 0) {
+        throw new ConflictError("This category is still referenced by inventory items or team accounts and cannot be deleted.");
       }
       await query("DELETE FROM subcategories WHERE catagoryid = $1", [categoryId]);
       await query("DELETE FROM categories WHERE catagoryid = $1", [categoryId]);
