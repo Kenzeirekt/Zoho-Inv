@@ -1245,7 +1245,7 @@ export function createSqliteRepositories(db) {
           reconciliation_date=datetime('now'),invoice_number=@invoiceNumber,invoice_date=@invoiceDate,
           purchase_method=@purchaseMethod,subtotal=@subtotal,discount=@discount,tax_amount=@taxAmount,
           other_charges=@otherCharges,total_amount=@totalAmount,payments_json=@paymentsJson,
-          notes=@notes,reconciled_by=@userId,updated_at=datetime('now')
+          notes=@notes,supplier_name=COALESCE(@supplierName,supplier_name),reconciled_by=@userId,updated_at=datetime('now')
           WHERE id=@id AND status='pending'`).run({
           id,invoiceNumber:data.invoiceNumber,invoiceDate:data.invoiceDate,purchaseMethod:data.purchaseMethod,
           subtotal:data.subtotal,discount:data.discount,taxAmount:data.taxAmount,otherCharges:data.otherCharges,
