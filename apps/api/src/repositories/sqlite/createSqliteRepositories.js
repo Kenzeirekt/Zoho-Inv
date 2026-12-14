@@ -761,7 +761,7 @@ export function createSqliteRepositories(db) {
         );
       });
     },
-    async setQuantityAndStatus(id, { quantity, status, expectedQuantity = undefined, expectedVersion = undefined }) {
+    async setQuantityAndStatus(id, { quantity, status, reconciledAt = null, expectedQuantity = undefined, expectedVersion = undefined }) {
       return runSerialized(() => {
         const existing = mapInventoryRow(
           db
@@ -778,7 +778,7 @@ export function createSqliteRepositories(db) {
           UPDATE inventory_items
           SET quantity = @quantity,
               status = COALESCE(@status, status),
-              reconciled_at = CASE WHEN @status = 'reconciled' THEN COALESCE(reconciled_at, datetime('now')) ELSE reconciled_at END,
+              reconciled_at = CASE WHEN @status = 'reconciled' THEN COALESCE(@reconciledAt, reconciled_at, datetime('now')) ELSE reconciled_at END,
               version = version + 1,
               updated_at = datetime('now')
           WHERE id = @id
@@ -788,6 +788,7 @@ export function createSqliteRepositories(db) {
           id,
           quantity,
           status: status ?? null,
+          reconciledAt: reconciledAt || null,
           expectedQuantity: expectedQuantity !== undefined ? Number(expectedQuantity) : null,
           expectedVersion: expectedVersion !== undefined ? Number(expectedVersion) : null
         });
