@@ -999,7 +999,7 @@ function intakePage() {
 }
 
 function bulkIntakePage() {
-  return \`
+  return `
     <div class="toolbar"><div><div class="eyebrow">Bulk Intake</div><h2>Choose Intake Type</h2><p>Capture supplier bills separately from individual stock-item intake.</p></div></div>
     <div class="grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px">
       <button type="button" class="panel" data-bulk-mode="invoice" style="text-align:left;cursor:pointer;border:1px solid var(--line);padding:22px">
@@ -1008,7 +1008,7 @@ function bulkIntakePage() {
       <button type="button" class="panel" data-bulk-mode="running" style="text-align:left;cursor:pointer;border:1px solid var(--line);padding:22px">
         <div style="font-size:28px;margin-bottom:12px">📋</div><h3>Running Intake</h3><p>Reserved for a future running-intake workflow.</p><span class="button secondary">Coming later</span>
       </button>
-    </div>\`;
+    </div>`;
 }
 
 function runningIntakePage() {
@@ -1016,19 +1016,19 @@ function runningIntakePage() {
 }
 
 function invoiceIntakePage() {
-  return \`
+  return `
     <div class="panel">
       <div class="detail-header"><div><h2>Invoice Intake</h2><p>Upload the supplier bill now. Invoice details and payment information can be reconciled later.</p></div><button class="button secondary" data-page="bulk-intake">← Back</button></div>
       <form id="invoice-intake-form" style="margin-top:14px">
         <div class="form-grid">
-          <div class="field"><label>Intake Date *</label><input type="date" name="intakeDate" value="\${todayDate()}" required></div>
+          <div class="field"><label>Intake Date *</label><input type="date" name="intakeDate" value="${todayDate()}" required></div>
           <div class="field"><label>Supplier / Vendor</label><input name="supplierName" maxlength="160" placeholder="Optional supplier name"></div>
           <div class="field full"><label>Bill Image *</label><input id="invoice-bill-image" type="file" accept="image/*"><small style="color:var(--muted)">Take a photo with your camera or choose an existing image from your gallery. Maximum 5 MB.</small></div>
         </div>
-        \${state.invoiceBillImage?\`<div style="margin-top:12px"><img src="\${state.invoiceBillImage}" alt="Bill preview" style="max-width:100%;max-height:360px;object-fit:contain;border:1px solid var(--line);border-radius:10px"><button type="button" class="button secondary" id="remove-invoice-bill" style="margin-top:8px">Remove image</button></div>\`:""}
-        <div class="form-actions"><button type="button" class="button secondary" data-page="bulk-intake">Cancel</button><button type="submit" class="button primary" \${state.invoiceBillImage?"":"disabled"}>Save Invoice Intake</button></div>
+        ${state.invoiceBillImage?`<div style="margin-top:12px"><img src="${state.invoiceBillImage}" alt="Bill preview" style="max-width:100%;max-height:360px;object-fit:contain;border:1px solid var(--line);border-radius:10px"><button type="button" class="button secondary" id="remove-invoice-bill" style="margin-top:8px">Remove image</button></div>`:""}
+        <div class="form-actions"><button type="button" class="button secondary" data-page="bulk-intake">Cancel</button><button type="submit" class="button primary" ${state.invoiceBillImage?"":"disabled"}>Save Invoice Intake</button></div>
       </form>
-    </div>\`;
+    </div>`;
 }
 
 function getInvoiceIntakeDraft(row) {
@@ -1051,48 +1051,48 @@ function invoiceIntakeReconciliationPage() {
   const row=state.selectedInvoiceIntake;
   if(!row)return invoiceQueuePage();
   const d=getInvoiceIntakeDraft(row),{total,paid,outstanding}=invoiceIntakeTotals();
-  return \`
+  return `
     <div class="panel">
-      <div class="detail-header"><div><h2>Invoice Reconciliation</h2><p>Intake date: \${esc(row.intakeDate)} · \${esc(row.supplierName||"Supplier not specified")}</p></div><button class="button secondary" data-page="selection">← Back to Queue</button></div>
-      \${row.billImageUrl?\`<div style="margin:12px 0"><a href="\${esc(row.billImageUrl)}" target="_blank" rel="noopener">Open uploaded bill image</a><br><img src="\${esc(row.billImageUrl)}" alt="Uploaded supplier bill" style="max-width:100%;max-height:320px;object-fit:contain;border:1px solid var(--line);border-radius:10px;margin-top:8px"></div>\`:""}
+      <div class="detail-header"><div><h2>Invoice Reconciliation</h2><p>Intake date: ${esc(row.intakeDate)} · ${esc(row.supplierName||"Supplier not specified")}</p></div><button class="button secondary" data-page="selection">← Back to Queue</button></div>
+      ${row.billImageUrl?`<div style="margin:12px 0"><a href="${esc(row.billImageUrl)}" target="_blank" rel="noopener">Open uploaded bill image</a><br><img src="${esc(row.billImageUrl)}" alt="Uploaded supplier bill" style="max-width:100%;max-height:320px;object-fit:contain;border:1px solid var(--line);border-radius:10px;margin-top:8px"></div>`:""}
       <form id="invoice-intake-reconcile-form">
         <div class="section-title blue">Supplier & Invoice Details</div>
         <div class="form-grid">
-          <div class="field"><label>Supplier / Vendor *</label><input name="supplier" value="\${esc(row.supplierName||"")}" required></div>
-          <div class="field"><label>Invoice Date *</label><input type="date" name="invoiceDate" value="\${esc(d.invoiceDate)}" required></div>
-          <div class="field"><label>Invoice Number *</label><input name="invoiceNumber" value="\${esc(d.invoiceNumber)}" required></div>
-          <div class="field"><label>Purchase Method *</label><select name="purchaseMethod">\${["Direct Supplier","Local Market","Online Marketplace","Wholesale Distributor"].map(x=>\`<option value="\${esc(x)}" \${d.purchaseMethod===x?"selected":""}>\${esc(x)}</option>\`).join("")}</select></div>
+          <div class="field"><label>Supplier / Vendor *</label><input name="supplier" value="${esc(row.supplierName||"")}" required></div>
+          <div class="field"><label>Invoice Date *</label><input type="date" name="invoiceDate" value="${esc(d.invoiceDate)}" required></div>
+          <div class="field"><label>Invoice Number *</label><input name="invoiceNumber" value="${esc(d.invoiceNumber)}" required></div>
+          <div class="field"><label>Purchase Method *</label><select name="purchaseMethod">${["Direct Supplier","Local Market","Online Marketplace","Wholesale Distributor"].map(x=>`<option value="${esc(x)}" ${d.purchaseMethod===x?"selected":""}>${esc(x)}</option>`).join("")}</select></div>
         </div>
         <div class="section-title amber">Financial Breakdown</div>
         <div class="form-grid">
-          <div class="field"><label>Subtotal (₹) *</label><input name="subtotal" type="number" min="0" step="0.01" value="\${esc(d.subtotal)}" required></div>
-          <div class="field"><label>Discount (₹)</label><input name="discount" type="number" min="0" step="0.01" value="\${esc(d.discount)}"></div>
-          <div class="field"><label>Tax / GST (₹)</label><input name="taxAmount" type="number" min="0" step="0.01" value="\${esc(d.taxAmount)}"></div>
-          <div class="field"><label>Other Charges / Freight (₹)</label><input name="otherCharges" type="number" min="0" step="0.01" value="\${esc(d.otherCharges)}"></div>
+          <div class="field"><label>Subtotal (₹) *</label><input name="subtotal" type="number" min="0" step="0.01" value="${esc(d.subtotal)}" required></div>
+          <div class="field"><label>Discount (₹)</label><input name="discount" type="number" min="0" step="0.01" value="${esc(d.discount)}"></div>
+          <div class="field"><label>Tax / GST (₹)</label><input name="taxAmount" type="number" min="0" step="0.01" value="${esc(d.taxAmount)}"></div>
+          <div class="field"><label>Other Charges / Freight (₹)</label><input name="otherCharges" type="number" min="0" step="0.01" value="${esc(d.otherCharges)}"></div>
         </div>
         <div class="financial-summary">
-          <div class="money-card total"><small>Total Invoice Amount</small><strong id="invoice-intake-total">\${money(total)}</strong></div>
-          <div class="money-card"><small>Total Paid</small><strong id="invoice-intake-paid">\${money(paid)}</strong></div>
-          <div class="money-card outstanding"><small>Outstanding Balance</small><strong id="invoice-intake-outstanding">\${money(outstanding)}</strong></div>
+          <div class="money-card total"><small>Total Invoice Amount</small><strong id="invoice-intake-total">${money(total)}</strong></div>
+          <div class="money-card"><small>Total Paid</small><strong id="invoice-intake-paid">${money(paid)}</strong></div>
+          <div class="money-card outstanding"><small>Outstanding Balance</small><strong id="invoice-intake-outstanding">${money(outstanding)}</strong></div>
         </div>
         <div class="section-title purple" style="justify-content:space-between"><span>Payment Details</span><button type="button" class="button secondary" id="invoice-intake-add-payment">＋ Add Split Payment</button></div>
         <div id="invoice-intake-payments">
-          \${state.invoiceIntakePayments.length?state.invoiceIntakePayments.map((p,i)=>\`
+          ${state.invoiceIntakePayments.length?state.invoiceIntakePayments.map((p,i)=>`
             <div class="payment-edit-card" style="margin-bottom:10px">
-              <div class="payment-edit-head"><span>Payment #\${i+1}</span><button type="button" class="button danger" data-invoice-intake-remove-payment="\${i}">Remove</button></div>
+              <div class="payment-edit-head"><span>Payment #${i+1}</span><button type="button" class="button danger" data-invoice-intake-remove-payment="${i}">Remove</button></div>
               <div class="form-grid">
-                <div class="field"><label>Date *</label><input type="date" data-invoice-pay-field="paymentDate" data-idx="\${i}" value="\${esc(p.paymentDate)}" required></div>
-                <div class="field"><label>Amount (₹) *</label><input type="number" min="0.01" step="0.01" data-invoice-pay-field="amount" data-idx="\${i}" value="\${esc(p.amount)}" required></div>
-                <div class="field"><label>Method *</label><select data-invoice-pay-field="paymentMethod" data-idx="\${i}">\${["UPI","NEFT","Bank Transfer","Cash","Card","Cheque"].map(x=>\`<option value="\${x}" \${p.paymentMethod===x?"selected":""}>\${x}</option>\`).join("")}</select></div>
-                <div class="field"><label>Source *</label><input data-invoice-pay-field="paymentSource" data-idx="\${i}" value="\${esc(p.paymentSource)}" required></div>
-                <div class="field full"><label>Transaction Reference</label><input data-invoice-pay-field="transactionReference" data-idx="\${i}" value="\${esc(p.transactionReference||"")}"></div>
+                <div class="field"><label>Date *</label><input type="date" data-invoice-pay-field="paymentDate" data-idx="${i}" value="${esc(p.paymentDate)}" required></div>
+                <div class="field"><label>Amount (₹) *</label><input type="number" min="0.01" step="0.01" data-invoice-pay-field="amount" data-idx="${i}" value="${esc(p.amount)}" required></div>
+                <div class="field"><label>Method *</label><select data-invoice-pay-field="paymentMethod" data-idx="${i}">${["UPI","NEFT","Bank Transfer","Cash","Card","Cheque"].map(x=>`<option value="${x}" ${p.paymentMethod===x?"selected":""}>${x}</option>`).join("")}</select></div>
+                <div class="field"><label>Source *</label><input data-invoice-pay-field="paymentSource" data-idx="${i}" value="${esc(p.paymentSource)}" required></div>
+                <div class="field full"><label>Transaction Reference</label><input data-invoice-pay-field="transactionReference" data-idx="${i}" value="${esc(p.transactionReference||"")}"></div>
               </div>
-            </div>\`).join(""):'<div class="empty">No payments recorded yet. Add a payment if the bill has already been paid.</div>'}
+            </div>`).join(""):'<div class="empty">No payments recorded yet. Add a payment if the bill has already been paid.</div>'}
         </div>
-        <div class="field" style="margin-top:12px"><label>Invoice Notes</label><textarea name="notes">\${esc(d.notes)}</textarea></div>
+        <div class="field" style="margin-top:12px"><label>Invoice Notes</label><textarea name="notes">${esc(d.notes)}</textarea></div>
         <div class="form-actions"><button type="button" class="button secondary" data-page="selection">Cancel</button><button type="submit" class="button primary">Save Invoice Reconciliation</button></div>
       </form>
-    </div>\`;
+    </div>`;
 }
 
 function selectionPage() {
