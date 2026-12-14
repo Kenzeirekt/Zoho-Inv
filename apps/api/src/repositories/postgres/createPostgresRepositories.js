@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { ConflictError } from "../../errors.js";
+import { ConflictError, ValidationError } from "../../errors.js";
 
 function escapeLikePattern(value) {
   return String(value || "").replace(/[\\%_]/g, "\\$&");
@@ -287,7 +287,7 @@ export function createPostgresRepositories(pool) {
         const category = String(categoryName || "").trim();
         const subcategory = String(subcategoryName || "").trim();
         const found = await query("SELECT catagoryid FROM categories WHERE lower(trim(name)) = lower(trim($1)) LIMIT 1", [category]);
-        if (!found.rowCount) throw new Error(`Unknown category: ${category}`);
+        if (!found.rowCount) throw new ValidationError(`Unknown category: ${category}`);
         const categoryId = found.rows[0].catagoryid;
         const inserted = await query(`
           INSERT INTO subcategories (catagoryid, name)
