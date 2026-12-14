@@ -488,13 +488,14 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     });
     assert.equal(renamedCategory.status, 200);
     assert.equal(renamedCategory.json.name, "Temporary Catalog Renamed");
+    const renamedCategoryId = renamedCategory.json.id;
 
     const deletedSubcategory = await apiReq(`/api/subcategories/${createdSubcategory.id}`, {
       method: "DELETE", headers: adminAuth
     });
     assert.equal(deletedSubcategory.status, 200);
 
-    const deletedCategory = await apiReq(`/api/categories/${categoryId}`, {
+    const deletedCategory = await apiReq(`/api/categories/${renamedCategoryId}`, {
       method: "DELETE", headers: adminAuth
     });
     assert.equal(deletedCategory.status, 200);
