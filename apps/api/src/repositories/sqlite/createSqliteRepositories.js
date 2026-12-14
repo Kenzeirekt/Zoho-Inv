@@ -137,6 +137,19 @@ function mapInvoiceLineRow(row) {
   };
 }
 
+function mapInvoiceIntakeRow(row) {
+  if(!row)return null;
+  return {
+    id:row.id,intakeDate:row.intake_date,supplierName:row.supplier_name ?? null,
+    billImagePath:row.bill_image_path,status:row.status,reconciliationDate:row.reconciliation_date ?? null,
+    invoiceNumber:row.invoice_number ?? null,invoiceDate:row.invoice_date ?? null,purchaseMethod:row.purchase_method ?? null,
+    subtotal:Number(row.subtotal || 0),discount:Number(row.discount || 0),taxAmount:Number(row.tax_amount || 0),
+    otherCharges:Number(row.other_charges || 0),totalAmount:Number(row.total_amount || 0),
+    payments:JSON.parse(row.payments_json || "[]"),notes:row.notes ?? null,
+    createdBy:row.created_by,reconciledBy:row.reconciled_by ?? null,createdAt:row.created_at,updatedAt:row.updated_at
+  };
+}
+
 function mapPaymentRow(row) {
   if (!row) return null;
   return {
@@ -1196,6 +1209,53 @@ export function createSqliteRepositories(db) {
           .prepare("SELECT * FROM payments WHERE invoice_id = ? ORDER BY payment_date ASC, rowid ASC")
           .all(invoiceId)
           .map(mapPaymentRow);
+      });
+    }
+    ,
+    async createInvoiceIntake(data) {
+      return runSerialized(() => {
+        const id=data.id || `IINT-${randomUUID().slice(0,10).toUpperCase()}`;
+        db.prepare(`INSERT INTO invoice_intakes (id,intake_date,supplier_name,bill_image_path,created_by)
+          VALUES (@id,@intakeDate,@supplierName,@billImagePath,@createdBy)`).run({
+          id,intakeDate:data.intakeDate,supplierName:data.supplierName || null,
+          billImagePath:data.billImagePath,createdBy:data.createdBy
+        });
+        return this.findInvoiceIntakeById(id);
+      });
+    },
+    async listInvoiceIntakes({status=null,search=""}={}) {
+      return runSerialized(() => {
+        const q=String(search || "").trim();
+        const rows=db.prepare(`SELECT * FROM invoice_intakes
+          WHERE (@status IS NULL OR status=@status)
+            AND (@search='' OR COALESCE(supplier_name,'') LIKE @like OR id LIKE @like)
+          ORDER BY intake_date DESC,created_at DESC`).all({
+          status:status || null,search:q,like:`%${q}%`
+        });
+        return rows.map(mapInvoiceIntakeRow);
+      });
+    },
+    async findInvoiceIntakeById(id) {
+      return runSerialized(() => mapInvoiceIntakeRow(db.prepare("SELECT * FROM invoice_intakes WHERE id=?").get(id)));
+    },
+    async reconcileInvoiceIntake(id,data,userId) {
+      return runSerialized(() => {
+        const result=db.prepare(`UPDATE invoice_intakes SET status='reconciled',
+          reconciliation_date=datetime('now'),invoice_number=@invoiceNumber,invoice_date=@invoiceDate,
+          purchase_method=@purchaseMethod,subtotal=@subtotal,discount=@discount,tax_amount=@taxAmount,
+          other_charges=@otherCharges,total_amount=@totalAmount,payments_json=@paymentsJson,
+          notes=@notes,reconciled_by=@userId,updated_at=datetime('now')
+          WHERE id=@id AND status='pending'`).run({
+          id,invoiceNumber:data.invoiceNumber,invoiceDate:data.invoiceDate,purchaseMethod:data.purchaseMethod,
+          subtotal:data.subtotal,discount:data.discount,taxAmount:data.taxAmount,otherCharges:data.otherCharges,
+          totalAmount:data.totalAmount,paymentsJson:JSON.stringify(data.payments || []),notes:data.notes || null,userId
+        });
+        if(!result.changes){
+          const existing=this.findInvoiceIntakeById(id);
+          if(!existing)return null;
+          throw new ConflictError("This invoice intake has already been reconciled");
+        }
+        return this.findInvoiceIntakeById(id);
       });
     }
   };
