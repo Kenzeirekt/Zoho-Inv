@@ -757,7 +757,7 @@ function mobileItemRow(item) {
           ${renderItemThumbnail(item)}
           <div style="min-width:0">
             <div class="item-name" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.description)}</div>
-            <div class="item-meta">${esc(item.category)} · ${esc(item.subcategory)} · ${esc(item.location)}${item.packDimension ? ` · ${esc(item.packDimension)}` : ""}</div>
+            <div class="item-meta">${esc(item.category)} · ${esc(item.subcategory)} · ${esc(item.location)}${item.numberOfUnits ? ` · ${item.numberOfUnits} × ` : ""}${item.packageTypeName ? esc(item.packageTypeName) : item.packDimension ? esc(item.packDimension) : ""}</div>
           </div>
         </div>
         <span class="badge ${item.status === "pending" ? "pending" : "reconciled"}">${item.status === "pending" ? "Pending" : "Finalized"}</span>
