@@ -2082,7 +2082,6 @@ function bindEvents() {
           supplier:String(draft.supplier||"").trim(),
           purchaseMethod:draft.purchaseMethod,
           subtotal,discount,taxAmount,otherCharges,totalAmount,
-          status:"pending",
           notes:draft.notes?String(draft.notes).trim():null,
           lines,payments,finalizeItems:true
         })
