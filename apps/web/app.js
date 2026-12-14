@@ -541,6 +541,8 @@ function renderMobileShell(pendingCount) {
     dashboard: "Overview",
     intake: "Inventory Intake",
     "bulk-intake": "Bulk Intake",
+    "invoice-intake": "Invoice Intake",
+    "running-intake": "Running Intake",
     selection: `Queue (${pendingCount})`,
     inventory: "Inventory",
     "invoice-reconciliation": "Invoice Reconciliation",
@@ -1272,7 +1274,7 @@ function reconciliationPage() {
           ${renderItemThumbnail(item)}
           <div>
             <h2>${d.hasExistingInvoice ? "Invoice & Audit:" : "Reconcile:"} ${esc(item.description)}</h2>
-            <p>${esc(item.category)} · ${esc(item.subcategory)} · Current Stock: <strong>${item.quantity} ${esc(item.unit)}</strong>${item.packDimension ? ` · ${esc(item.packDimension)}` : ""}</p>
+            <p>Intake Date: ${esc((item.enteredAt || item.entered_at || "").slice(0,10) || "—")} · ${esc(item.category)} · ${esc(item.subcategory)} · Current Stock: <strong>${item.quantity} ${esc(item.unit)}</strong>${item.packDimension ? ` · ${esc(item.packDimension)}` : ""}</p>
           </div>
         </div>
         <button type="button" class="button secondary" data-page="selection">← Back to Queue</button>
