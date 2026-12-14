@@ -283,24 +283,6 @@ const invoiceIntakeCreateSchema = z.object({
   })
 });
 
-const invoiceIntakeReconcileSchema = z.object({
-  supplierName: z.string().trim().max(160).optional().nullable(),
-  invoiceNumber: z.string().trim().min(1).max(80),
-  invoiceDate: z.string().date(),
-  purchaseMethod: z.string().trim().min(1).max(40),
-  subtotal: z.number().finite().nonnegative(),
-  discount: z.number().finite().nonnegative().default(0),
-  taxAmount: z.number().finite().nonnegative().default(0),
-  otherCharges: z.number().finite().nonnegative().default(0),
-  totalAmount: z.number().finite().nonnegative(),
-  payments: z.array(paymentEntrySchema).max(50).default([]),
-  notes: z.string().trim().max(1000).optional().nullable()
-}).refine((v) => Math.abs(v.totalAmount - (v.subtotal - v.discount + v.taxAmount + v.otherCharges)) <= 0.01, {
-  message: "Total amount does not match subtotal, discount, tax and other charges"
-}).refine((v) => v.payments.reduce((sum,p)=>sum+Number(p.amount||0),0) <= v.totalAmount + 0.01, {
-  message: "Payments cannot exceed the total invoice amount"
-});
-
 const itemMetadataUpdateSchema = z.object({
   description: z.string().trim().min(1).max(300).optional(),
   category: z.string().trim().min(1).max(80).optional(),
@@ -381,6 +363,24 @@ const paymentEntrySchema = z.object({
   paymentSource: z.string().trim().min(1).max(100),
   amount: z.number().finite().positive(),
   transactionReference: z.string().trim().max(120).optional().nullable()
+});
+
+const invoiceIntakeReconcileSchema = z.object({
+  supplierName: z.string().trim().max(160).optional().nullable(),
+  invoiceNumber: z.string().trim().min(1).max(80),
+  invoiceDate: z.string().date(),
+  purchaseMethod: z.string().trim().min(1).max(40),
+  subtotal: z.number().finite().nonnegative(),
+  discount: z.number().finite().nonnegative().default(0),
+  taxAmount: z.number().finite().nonnegative().default(0),
+  otherCharges: z.number().finite().nonnegative().default(0),
+  totalAmount: z.number().finite().nonnegative(),
+  payments: z.array(paymentEntrySchema).max(50).default([]),
+  notes: z.string().trim().max(1000).optional().nullable()
+}).refine((v) => Math.abs(v.totalAmount - (v.subtotal - v.discount + v.taxAmount + v.otherCharges)) <= 0.01, {
+  message: "Total amount does not match subtotal, discount, tax and other charges"
+}).refine((v) => v.payments.reduce((sum,p)=>sum+Number(p.amount||0),0) <= v.totalAmount + 0.01, {
+  message: "Payments cannot exceed the total invoice amount"
 });
 
 const invoiceLineSchema = z.object({
