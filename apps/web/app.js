@@ -1159,7 +1159,7 @@ function getBatchInvoiceDraft(selected) {
   const selectedIds = selected.map(item => item.id);
   if (!state.batchInvoiceDraft || JSON.stringify(state.batchInvoiceDraft.selectedIds) !== JSON.stringify(selectedIds)) {
     state.batchInvoiceDraft = {
-      selectedIds, invoiceDate: todayDate(), invoiceNumber: "", supplier: "",
+      selectedIds, invoiceDate: todayDate(), reconciliationDate: todayDate(), invoiceNumber: "", supplier: "",
       purchaseMethod: "Direct Supplier", discount: 0, taxAmount: 0, otherCharges: 0, notes: "",
       lines: selected.map(item => ({ inventoryItemId:item.id, invoiceQuantity:Number(item.quantity||0), verifiedQuantity:Number(item.quantity||0), unitPrice:0 }))
     };
@@ -1181,7 +1181,7 @@ function syncBatchInvoiceDraftFromDom() {
   const draft=state.batchInvoiceDraft,form=document.querySelector("#batch-invoice-form");
   if(!draft||!form)return;
   const data=new FormData(form);
-  for(const field of ["invoiceDate","invoiceNumber","supplier","purchaseMethod","discount","taxAmount","otherCharges","notes"])
+  for(const field of ["invoiceDate","reconciliationDate","invoiceNumber","supplier","purchaseMethod","discount","taxAmount","otherCharges","notes"])
     if(data.has(field))draft[field]=["discount","taxAmount","otherCharges"].includes(field)?Number(data.get(field)||0):data.get(field);
   draft.lines.forEach((line,index)=>{
     line.invoiceQuantity=Number(data.get("invoiceQty-"+index)||0);
@@ -1212,6 +1212,7 @@ function batchInvoicePage() {
         <div class="section-title blue">Supplier & Invoice Details</div>
         <div class="form-grid">
           <div class="field"><label>Invoice Date *</label><input name="invoiceDate" type="date" value="${esc(draft.invoiceDate)}" required></div>
+          <div class="field"><label>Reconciliation Date *</label><input name="reconciliationDate" type="date" value="${esc(draft.reconciliationDate||todayDate())}" required></div>
           <div class="field"><label>Invoice Number *</label><input name="invoiceNumber" value="${esc(draft.invoiceNumber)}" required></div>
           <div class="field"><label>Supplier / Vendor *</label><input name="supplier" value="${esc(draft.supplier)}" placeholder="Enter supplier name" required></div>
           <div class="field"><label>Purchase Method *</label><select name="purchaseMethod">${["Direct Supplier","Local Market","Online Marketplace","Wholesale Distributor"].map(x=>`<option value="${esc(x)}" ${draft.purchaseMethod===x?"selected":""}>${esc(x)}</option>`).join("")}</select></div>
@@ -1283,6 +1284,8 @@ function reconciliationPage() {
           <div class="field">
             <label>Invoice Date *</label>
             <input id="inv-date" type="date" value="${esc(d.invoiceDate)}" required>
+            <label style="margin-top:8px">Reconciliation Date *</label>
+            <input id="rec-date" type="date" value="${esc(d.reconciliationDate||todayDate())}" required>
           </div>
           <div class="field">
             <label>Invoice Number *</label>
@@ -1815,6 +1818,7 @@ async function openReconciliationForItem(itemId) {
         hasExistingInvoice: true,
         invoiceNumber: inv.invoiceNumber || inv.invoice_number || "",
         invoiceDate: inv.invoiceDate || inv.invoice_date || todayDate(),
+        reconciliationDate: (item.reconciledAt || item.reconciled_at || todayDate()).slice(0,10),
         supplier: inv.supplier || "",
         purchaseMethod: inv.purchaseMethod || inv.purchase_method || "Direct Supplier",
         unitPrice: inv.unitPrice ?? inv.unit_price ?? "",
@@ -1838,6 +1842,7 @@ async function openReconciliationForItem(itemId) {
         hasExistingInvoice: false,
         invoiceNumber: "",
         invoiceDate: todayDate(),
+        reconciliationDate: todayDate(),
         supplier: "",
         purchaseMethod: "Direct Supplier",
         unitPrice: "",
@@ -2292,6 +2297,7 @@ function bindEvents() {
         body:JSON.stringify({
           invoiceNumber:String(draft.invoiceNumber||"").trim(),
           invoiceDate:draft.invoiceDate,
+          reconciliationDate:draft.reconciliationDate || todayDate(),
           supplier:String(draft.supplier||"").trim(),
           purchaseMethod:draft.purchaseMethod,
           subtotal,discount,taxAmount,otherCharges,totalAmount,
@@ -2609,6 +2615,7 @@ function bindEvents() {
       const payload = {
         invoiceNumber: String(d.invoiceNumber || "").trim(),
         invoiceDate: d.invoiceDate,
+        reconciliationDate: document.querySelector("#rec-date")?.value || d.reconciliationDate || todayDate(),
         supplier: String(d.supplier || "").trim(),
         purchaseMethod: d.purchaseMethod,
         unitPrice: d.unitPrice === "" || d.unitPrice === null ? null : Number(d.unitPrice),
