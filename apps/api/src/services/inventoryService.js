@@ -132,6 +132,11 @@ export function createInventoryService(repos, stockMovementService, mediaStorage
 
     const id = `ITM-${randomUUID().slice(0, 8).toUpperCase()}`;
     const packDimension = data.packDimension || data.pack || null;
+    const availablePackageTypes = await repos.packageTypes.list({ activeOnly: true });
+    const packageType = data.packageTypeId ? await repos.packageTypes.findActiveById(data.packageTypeId) : availablePackageTypes.find((entry) => entry.name.toLowerCase() === "loose") || availablePackageTypes[0];
+    if (!packageType) throw new ValidationError("No active package type is configured");
+    const numberOfUnits = Number(data.numberOfUnits ?? 1);
+    if (!Number.isFinite(numberOfUnits) || numberOfUnits <= 0) throw new ValidationError("Number of Units must be greater than zero");
     const storedImage = mediaStorage
       ? await mediaStorage.persistItemImage(data.image || null, id)
       : (data.image || null);
@@ -146,6 +151,9 @@ export function createInventoryService(repos, stockMovementService, mediaStorage
         unit: data.unit,
         location: data.location,
         packDimension,
+        numberOfUnits,
+        packageTypeId: packageType.id,
+        packageTypeName: packageType.name,
         status: "pending",
         image: storedImage,
         notes: data.notes || null,
