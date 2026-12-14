@@ -318,6 +318,12 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
 
       const existingLines = await repos.purchaseInvoices.listLinesByInvoiceId(invoiceId);
       await assertUserCanAccessInvoiceLines(user, existingLines);
+      for (const line of existingLines) {
+        const linkedItem = await repos.inventory.findById(line.inventoryItemId);
+        if (linkedItem?.status === "reconciled" || linkedItem?.status === "finalized") {
+          throw new ConflictError("This invoice contains finalized reconciliation entries and cannot be edited. Use a separate stock adjustment for corrections.");
+        }
+      }
 
       // Reconciled invoices represent finalized intake records and must remain
       // immutable through this generic invoice-editing route as well.
@@ -479,7 +485,7 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
       }
 
       const existingInvoice = await repos.purchaseInvoices.findLatestByItemId(item.id);
-      if (item.status === "finalized" || existingInvoice?.status === "reconciled") {
+      if (item.status === "finalized" || item.status === "reconciled" || existingInvoice?.status === "reconciled") {
         throw new ConflictError("This intake has been finalized and cannot be reconciled or edited again. Record a separate stock adjustment with a reason if a correction is needed.");
       }
       if (!isUpdate && existingInvoice) {
