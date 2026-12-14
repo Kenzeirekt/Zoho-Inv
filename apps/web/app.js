@@ -1007,10 +1007,17 @@ function selectionPage() {
         <select id="status-filter" style="width:auto;min-width:140px"><option value="all" ${state.statusFilter==="all"?"selected":""}>All Statuses</option><option value="pending" ${state.statusFilter==="pending"?"selected":""}>Pending Only</option><option value="reconciled" ${state.statusFilter==="reconciled"?"selected":""}>Reconciled Only</option></select>
       </div>
       ${hasBusinessWideAccess() ? `
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;padding:10px;background:#f5f8f7;border:1px solid var(--line);border-radius:10px">
-          <label style="display:flex;align-items:center;gap:7px;margin-right:auto"><input type="checkbox" data-select-all ${allSelected?"checked":""} ${eligible.length?"":"disabled"}> Select all eligible</label>
-          ${selectedCount ? `<button class="button secondary" data-batch-action="count">View Selected Count (${selectedCount})</button><button class="button secondary" data-batch-action="individual">Reconcile Selected</button><button class="button primary" data-batch-action="single-invoice">Batch Reconcile to Single Invoice</button><button class="button secondary" data-batch-action="clear">Clear Selection</button>` : ""}
-        </div>` : ""}
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+          <label style="display:flex;align-items:center;gap:7px;font-size:12px;font-weight:600"><input type="checkbox" data-select-all ${allSelected?"checked":""} ${eligible.length?"":"disabled"}> Select all eligible</label>
+        </div>
+        ${selectedCount ? `
+          <div class="batch-toolbar" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;padding:10px;background:#f5f8f7;border:1px solid var(--line);border-radius:10px">
+            <button class="button secondary" data-batch-action="count">View Selected Count (${selectedCount})</button>
+            <button class="button secondary" data-batch-action="individual">Reconcile Selected</button>
+            <button class="button primary" data-batch-action="single-invoice">Batch Reconcile to Single Invoice</button>
+            <button class="button secondary" data-batch-action="clear">Clear Selection</button>
+          </div>` : ""}
+      ` : ""}
       <div id="item-list-container">
         ${filtered.length ? filtered.map(item => `<div style="display:flex;align-items:stretch;gap:8px">${hasBusinessWideAccess() && item.status==="pending" ? `<label style="display:flex;align-items:center;padding:0 4px"><input type="checkbox" data-select-item="${esc(item.id)}" ${state.selectedItemIds.includes(item.id)?"checked":""} aria-label="Select ${esc(item.description)}"></label>` : ""}<div style="flex:1;min-width:0">${mobileItemRow(item)}</div></div>`).join("") : '<div class="empty">No inventory items match your search.</div>'}
       </div>
