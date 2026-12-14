@@ -769,8 +769,9 @@ function mobileItemRow(item) {
 
 function intakePage() {
   const draft = state.intakeDraft;
-  const canManageCatalog = hasBusinessWideAccess();
-  const categoryOptions = canManageCatalog
+  const canSelectAnyCategory = hasBusinessWideAccess();
+  const canManageCatalog = isAdminUser();
+  const categoryOptions = canSelectAnyCategory
     ? Object.keys(state.subcategories)
     : [state.user.assignedCategory || state.intakeCategory];
   const activeSubs = state.subcategories[state.intakeCategory] || [];
@@ -854,10 +855,10 @@ function intakePage() {
 
           <div class="field">
             <label>Category *</label>
-            <select name="category" id="intake-category-select" required ${canManageCatalog ? "" : "disabled"}>
+            <select name="category" id="intake-category-select" required ${canSelectAnyCategory ? "" : "disabled"}>
               ${categoryOptions.map((cat) => `<option value="${esc(cat)}" ${state.intakeCategory === cat ? "selected" : ""}>${esc(cat)}</option>`).join("")}
             </select>
-            ${!canManageCatalog ? `<input type="hidden" name="category" value="${esc(state.intakeCategory)}" />` : ""}
+            ${!canSelectAnyCategory ? `<input type="hidden" name="category" value="${esc(state.intakeCategory)}" />` : ""}
           </div>
 
           <div class="field">
