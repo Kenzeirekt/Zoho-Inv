@@ -1925,7 +1925,7 @@ function bindEvents() {
     try{
       const data=Object.fromEntries(new FormData(form));
       const selected=state.items.filter(item=>state.selectedItemIds.includes(item.id)&&item.status==="pending");
-      const lines=selected.map((item,i)=>({inventoryItemId:item.id,invoicedQuantity:Number(data[`invoiceQty-${i}`]),receivedQuantity:Number(data[`verifiedQty-${i}`]),unit:item.unit,unitPrice:Number(data[`unitPrice-${i}`]),verificationStatus:Math.abs(Number(data[`verifiedQty-${i}`])-item.quantity)<0.0001?"verified":"discrepancy"}));
+      const lines=selected.map((item,i)=>({inventoryItemId:item.id,invoicedQuantity:Number(data[`invoiceQty-${i}`]),receivedQuantity:Number(data[`verifiedQty-${i}`]),unit:item.unit,unitPrice:Number(data[`unitPrice-${i}`]),verificationStatus:Math.abs(Number(data[`verifiedQty-${i}`])-Number(data[`invoiceQty-${i}`]))<0.0001?"verified":"discrepancy"}));
       const subtotal=round2(lines.reduce((sum,line)=>sum+line.invoicedQuantity*line.unitPrice,0));
       await api("/invoices",{method:"POST",idempotencyKey:createIdempotencyKey(),body:JSON.stringify({invoiceNumber:String(data.invoiceNumber).trim(),invoiceDate:data.invoiceDate,supplier:String(data.supplier).trim(),purchaseMethod:data.purchaseMethod,subtotal,totalAmount:subtotal,status:"pending",notes:data.notes||null,lines,payments:[],finalizeItems:true})});
       await refreshAppData();state.selectedItemIds=[];state.batchQueue=[];state.page="selection";render();showToast("Shared invoice saved and entries reconciled");
