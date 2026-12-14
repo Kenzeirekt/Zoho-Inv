@@ -912,7 +912,7 @@ app.post("/api/subcategories", requireAuth, requireRole(ROLES.ADMIN), async (req
         user: req.user,
         operationType: "SUBCATEGORY_CREATE",
         entityType: "subcategory",
-        entityId: `${saved.category}:${saved.subcategory}`,
+        entityId: `${saved.category}:${saved.added}`,
         category: saved.category,
         newValue: saved,
         ipAddress: clientIp
