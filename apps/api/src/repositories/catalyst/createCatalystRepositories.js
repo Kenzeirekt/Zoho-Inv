@@ -1153,6 +1153,11 @@ export function createCatalystRepositories({ getCatalystApp, tables = CATALYST_T
       }
       return this.listPaymentsByInvoiceId(invoiceId);
     }
+    ,
+    async createInvoiceIntake() { throw new Error("Invoice intake queue is not supported by the Catalyst repository adapter yet"); },
+    async listInvoiceIntakes() { throw new Error("Invoice intake queue is not supported by the Catalyst repository adapter yet"); },
+    async findInvoiceIntakeById() { throw new Error("Invoice intake queue is not supported by the Catalyst repository adapter yet"); },
+    async reconcileInvoiceIntake() { throw new Error("Invoice intake queue is not supported by the Catalyst repository adapter yet"); }
   };
 
   const idempotency = {
