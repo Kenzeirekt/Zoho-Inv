@@ -121,6 +121,10 @@ const configuredCorsOrigins = (process.env.CORS_ORIGINS || "")
 function isOriginAllowed(origin) {
   if (!origin) return true;
   if (configuredCorsOrigins.includes(origin)) return true;
+  // Allow the Stockwise Vercel project aliases and per-commit deployment URLs.
+  // Keep this scoped to the Stockwise project instead of allowing all *.vercel.app origins.
+  if (/^https:\/\/stockwise(?:-[a-z0-9-]+)?-eemon-mukherjees-projects\.vercel\.app$/i.test(origin)) return true;
+  if (/^https:\/\/stockwise-ebon\.vercel\.app$/i.test(origin)) return true;
   if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return true;
   if (/^capacitor:\/\/localhost$/i.test(origin)) return true;
   if (/^https:\/\/[a-z0-9.-]+\.run\.app$/i.test(origin)) return true;
@@ -222,6 +226,19 @@ const updateUserSchema = z
     message: "Provide at least one field to update"
   });
 
+const categorySchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  description: z.string().trim().max(500).optional().nullable()
+});
+const categoryUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  description: z.string().trim().max(500).optional().nullable()
+}).refine((value) => Object.keys(value).length > 0, {
+  message: "Provide at least one field to update"
+});
+const subcategoryUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(100)
+});
 const subcategorySchema = z.object({
   category: z.string().trim().min(1).max(80),
   subcategory: z.string().trim().min(1).max(100)
@@ -765,7 +782,113 @@ app.patch("/api/users/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, r
   }
 });
 
-// Manager & Admin Subcategories API
+// Category master data and admin-only CRUD
+app.get("/api/categories", requireAuth, async (_req, res, next) => {
+  try {
+    res.json(await repositories.categories.listCategories());
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post("/api/categories", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const parsed = categorySchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "Invalid category payload", details: parsed.error.flatten() });
+    const clientIp = getClientIp(req);
+    const created = await repositories.transactionManager.runInTransaction(async () => {
+      const saved = await repositories.categories.createCategory(parsed.data);
+      await auditService.recordStrict({
+        user: req.user, operationType: "CATEGORY_CREATE", entityType: "category",
+        entityId: String(saved.id), category: saved.name, newValue: saved, ipAddress: clientIp
+      });
+      return saved;
+    });
+    res.status(201).json(created);
+  } catch (err) { next(err); }
+});
+
+app.patch("/api/categories/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const parsed = categoryUpdateSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "Invalid category update payload", details: parsed.error.flatten() });
+    const clientIp = getClientIp(req);
+    const updated = await repositories.transactionManager.runInTransaction(async () => {
+      const previous = (await repositories.categories.listCategories()).find((row) => String(row.id) === String(req.params.id));
+      if (!previous) throw new NotFoundError("Category not found");
+      const saved = await repositories.categories.updateCategory(req.params.id, parsed.data);
+      await auditService.recordStrict({
+        user: req.user, operationType: "CATEGORY_UPDATE", entityType: "category",
+        entityId: String(saved.id), category: saved.name, previousValue: previous,
+        newValue: saved, ipAddress: clientIp
+      });
+      return saved;
+    });
+    res.json(updated);
+  } catch (err) { next(err); }
+});
+
+app.delete("/api/categories/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const clientIp = getClientIp(req);
+    const deleted = await repositories.transactionManager.runInTransaction(async () => {
+      const previous = (await repositories.categories.listCategories()).find((row) => String(row.id) === String(req.params.id));
+      if (!previous) throw new NotFoundError("Category not found");
+      const saved = await repositories.categories.deleteCategory(req.params.id);
+      await auditService.recordStrict({
+        user: req.user, operationType: "CATEGORY_DELETE", entityType: "category",
+        entityId: String(req.params.id), category: previous.name, previousValue: previous,
+        ipAddress: clientIp
+      });
+      return saved;
+    });
+    res.json({ deleted: true, category: deleted });
+  } catch (err) { next(err); }
+});
+
+app.patch("/api/subcategories/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const parsed = subcategoryUpdateSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "Invalid subcategory update payload", details: parsed.error.flatten() });
+    const clientIp = getClientIp(req);
+    const updated = await repositories.transactionManager.runInTransaction(async () => {
+      const previous = (await repositories.categories.listCategories())
+        .flatMap((category) => category.subcategories.map((subcategory) => ({ ...subcategory, category: category.name })))
+        .find((row) => String(row.id) === String(req.params.id));
+      if (!previous) throw new NotFoundError("Subcategory not found");
+      const saved = await repositories.categories.updateSubcategory(req.params.id, parsed.data);
+      await auditService.recordStrict({
+        user: req.user, operationType: "SUBCATEGORY_UPDATE", entityType: "subcategory",
+        entityId: String(saved.id), category: saved.category, previousValue: previous,
+        newValue: saved, ipAddress: clientIp
+      });
+      return saved;
+    });
+    res.json(updated);
+  } catch (err) { next(err); }
+});
+
+app.delete("/api/subcategories/:id", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
+  try {
+    const clientIp = getClientIp(req);
+    const deleted = await repositories.transactionManager.runInTransaction(async () => {
+      const previous = (await repositories.categories.listCategories())
+        .flatMap((category) => category.subcategories.map((subcategory) => ({ ...subcategory, category: category.name })))
+        .find((row) => String(row.id) === String(req.params.id));
+      if (!previous) throw new NotFoundError("Subcategory not found");
+      const saved = await repositories.categories.deleteSubcategory(req.params.id);
+      await auditService.recordStrict({
+        user: req.user, operationType: "SUBCATEGORY_DELETE", entityType: "subcategory",
+        entityId: String(req.params.id), category: previous.category,
+        previousValue: previous, ipAddress: clientIp
+      });
+      return saved;
+    });
+    res.json({ deleted: true, subcategory: deleted });
+  } catch (err) { next(err); }
+});
+
+// Admin-only subcategory creation. Listing remains available to authenticated roles.
 app.get("/api/subcategories", requireAuth, async (_req, res, next) => {
   try {
     res.json(await repositories.categories.listSubcategoriesMap());
@@ -774,7 +897,7 @@ app.get("/api/subcategories", requireAuth, async (_req, res, next) => {
   }
 });
 
-app.post("/api/subcategories", requireAuth, requireRole(ROLES.ADMIN, ROLES.MANAGER), async (req, res, next) => {
+app.post("/api/subcategories", requireAuth, requireRole(ROLES.ADMIN), async (req, res, next) => {
   try {
     const parsed = subcategorySchema.safeParse(req.body);
     if (!parsed.success) {
