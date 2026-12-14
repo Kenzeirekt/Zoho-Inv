@@ -1042,7 +1042,7 @@ export const MIGRATIONS = [
     up: (targetDb) => {
       const columns = targetDb.prepare("PRAGMA table_info(inventory_items)").all().map((column) => column.name);
       targetDb.exec("CREATE TABLE IF NOT EXISTS package_types (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE, is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), created_by TEXT);");
-      if (!columns.includes("number_of_units")) targetDb.exec("ALTER TABLE inventory_items ADD COLUMN number_of_units REAL NOT NULL DEFAULT 1 CHECK (number_of_units > 0);");
+      if (!columns.includes("number_of_units")) targetDb.exec("ALTER TABLE inventory_items ADD COLUMN number_of_units INTEGER NOT NULL DEFAULT 1 CHECK (number_of_units > 0);");
       if (!columns.includes("package_type_id")) targetDb.exec("ALTER TABLE inventory_items ADD COLUMN package_type_id INTEGER REFERENCES package_types(id) ON DELETE RESTRICT;");
       if (!columns.includes("package_type_name_snapshot")) targetDb.exec("ALTER TABLE inventory_items ADD COLUMN package_type_name_snapshot TEXT;");
       const names = ["sealed plastic", "tin/bulk tin", "bosta/jute bag", "loose", "bottle/jug", "packaged box", "plastic box", "bucket", "plastic container"];
