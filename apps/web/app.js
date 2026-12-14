@@ -699,6 +699,7 @@ function renderCurrentPage() {
     case "dashboard": return dashboardPage();
     case "intake": return intakePage();
     case "bulk-intake": return bulkIntakePage();
+    case "running-intake": return runningIntakePage();
     case "invoice-intake": return invoiceIntakePage();
     case "selection": return selectionPage();
     case "reconciliation": return reconciliationPage();
@@ -1006,6 +1007,10 @@ function bulkIntakePage() {
         <div style="font-size:28px;margin-bottom:12px">📋</div><h3>Running Intake</h3><p>Reserved for a future running-intake workflow.</p><span class="button secondary">Coming later</span>
       </button>
     </div>\`;
+}
+
+function runningIntakePage() {
+  return `<div class="panel"><div class="detail-header"><div><h2>Running Intake</h2><p>This workflow is reserved for a future implementation.</p></div><button class="button secondary" data-page="bulk-intake">← Back</button></div></div>`;
 }
 
 function invoiceIntakePage() {
@@ -2111,6 +2116,90 @@ function bindEvents() {
       render();
     });
   });
+
+  document.querySelectorAll("[data-queue-tab]").forEach(btn=>btn.addEventListener("click",()=>{
+    state.queueTab=btn.dataset.queueTab;state.selectedItemIds=[];render();
+  }));
+  document.querySelectorAll("[data-bulk-mode]").forEach(btn=>btn.addEventListener("click",()=>{
+    state.page=btn.dataset.bulkMode==="invoice"?"invoice-intake":"running-intake";render();
+  }));
+  document.querySelector("#invoice-bill-image")?.addEventListener("change",async e=>{
+    const file=e.target.files?.[0];
+    if(!file)return;
+    if(!file.type.startsWith("image/")){showToast("Please choose an image file.");e.target.value="";return;}
+    if(file.size>5*1024*1024){showToast("Bill image must be 5 MB or smaller.");e.target.value="";return;}
+    state.invoiceBillImage=await new Promise((resolve,reject)=>{
+      const reader=new FileReader();reader.onload=()=>resolve(String(reader.result));reader.onerror=reject;reader.readAsDataURL(file);
+    });
+    render();
+  });
+  document.querySelector("#remove-invoice-bill")?.addEventListener("click",()=>{state.invoiceBillImage=null;render();});
+  document.querySelector("#invoice-intake-form")?.addEventListener("submit",async e=>{
+    e.preventDefault();
+    if(!state.invoiceBillImage){showToast("Upload the bill image before saving.");return;}
+    const form=e.target;if(form.dataset.submitting==="true")return;form.dataset.submitting="true";
+    const button=form.querySelector('button[type="submit"]');if(button)button.disabled=true;
+    const data=Object.fromEntries(new FormData(form));
+    try{
+      await api("/invoice-intakes",{method:"POST",idempotencyKey:createIdempotencyKey(),body:JSON.stringify({
+        intakeDate:data.intakeDate,supplierName:data.supplierName?.trim()||null,billImage:state.invoiceBillImage
+      })});
+      state.invoiceBillImage=null;state.page="selection";state.queueTab="invoices";
+      await refreshAppData();render();showToast("Invoice added to the reconciliation queue.");
+    }catch(err){showError(err);}
+    finally{form.dataset.submitting="false";if(button)button.disabled=false;}
+  });
+  document.querySelectorAll("[data-reconcile-invoice-intake]").forEach(btn=>btn.addEventListener("click",async()=>{
+    try{
+      const row=await api("/invoice-intakes/"+encodeURIComponent(btn.dataset.reconcileInvoiceIntake));
+      state.selectedInvoiceIntake=row;state.invoiceIntakeDraft=null;state.invoiceIntakePayments=[];
+      state.page="invoice-reconciliation";render();
+    }catch(err){showError(err);}
+  }));
+  const invoiceRecForm=document.querySelector("#invoice-intake-reconcile-form");
+  if(invoiceRecForm){
+    const sync=()=>{
+      const d=state.invoiceIntakeDraft;if(!d)return;
+      const fd=new FormData(invoiceRecForm);
+      for(const key of ["invoiceNumber","invoiceDate","purchaseMethod","notes"])if(fd.has(key))d[key]=fd.get(key);
+      for(const key of ["subtotal","discount","taxAmount","otherCharges"])if(fd.has(key))d[key]=Number(fd.get(key)||0);
+      document.querySelectorAll("[data-invoice-pay-field]").forEach(el=>{
+        const i=Number(el.dataset.idx),key=el.dataset.invoicePayField;
+        if(state.invoiceIntakePayments[i])state.invoiceIntakePayments[i][key]=key==="amount"?Number(el.value||0):el.value;
+      });
+      const totals=invoiceIntakeTotals();
+      const ids={"#invoice-intake-total":money(totals.total),"#invoice-intake-paid":money(totals.paid),"#invoice-intake-outstanding":money(totals.outstanding)};
+      Object.entries(ids).forEach(([sel,val])=>{const el=document.querySelector(sel);if(el)el.textContent=val;});
+    };
+    invoiceRecForm.querySelectorAll("input,select,textarea").forEach(el=>{el.addEventListener("input",sync);el.addEventListener("change",sync);});
+    document.querySelector("#invoice-intake-add-payment")?.addEventListener("click",()=>{
+      sync();const totals=invoiceIntakeTotals();
+      state.invoiceIntakePayments.push({paymentDate:todayDate(),paymentMethod:"UPI",paymentSource:"Business Bank A/c",amount:Math.max(0,totals.outstanding),transactionReference:""});
+      render();
+    });
+    document.querySelectorAll("[data-invoice-pay-field]").forEach(el=>{el.addEventListener("input",sync);el.addEventListener("change",sync);});
+    document.querySelectorAll("[data-invoice-intake-remove-payment]").forEach(btn=>btn.addEventListener("click",()=>{
+      sync();state.invoiceIntakePayments.splice(Number(btn.dataset.invoiceIntakeRemovePayment),1);render();
+    }));
+    invoiceRecForm.addEventListener("submit",async e=>{
+      e.preventDefault();if(e.target.dataset.submitting==="true")return;sync();
+      const d=state.invoiceIntakeDraft,totals=invoiceIntakeTotals();
+      if(totals.paid>totals.total+0.01){showToast("Total payments cannot exceed the invoice amount.");return;}
+      e.target.dataset.submitting="true";const submit=e.target.querySelector('button[type="submit"]');if(submit)submit.disabled=true;
+      try{
+        await api("/invoice-intakes/"+encodeURIComponent(d.id)+"/reconcile",{method:"PUT",idempotencyKey:createIdempotencyKey(),body:JSON.stringify({
+          supplierName:String(state.selectedInvoiceIntake.supplierName||"").trim()||null,
+          invoiceNumber:d.invoiceNumber,invoiceDate:d.invoiceDate,purchaseMethod:d.purchaseMethod,
+          subtotal:totals.subtotal,discount:Number(d.discount||0),taxAmount:Number(d.taxAmount||0),
+          otherCharges:Number(d.otherCharges||0),totalAmount:totals.total,
+          payments:state.invoiceIntakePayments.map(p=>({...p,amount:Number(p.amount)})),notes:d.notes||null
+        })});
+        await refreshAppData();state.selectedInvoiceIntake=null;state.invoiceIntakeDraft=null;state.invoiceIntakePayments=[];
+        state.page="selection";state.queueTab="invoices";render();showToast("Invoice reconciliation saved.");
+      }catch(err){showError(err);}
+      finally{e.target.dataset.submitting="false";if(submit)submit.disabled=false;}
+    });
+  }
 
   document.querySelectorAll("[data-reconcile]").forEach((btn) => btn.addEventListener("click", () => openReconciliationForItem(btn.dataset.reconcile)));
   document.querySelectorAll("[data-select-item]").forEach(el => el.addEventListener("change", () => {
