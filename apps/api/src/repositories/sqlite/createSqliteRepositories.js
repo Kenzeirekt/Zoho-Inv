@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { ConflictError } from "../../errors.js";
+import { ConflictError, ValidationError } from "../../errors.js";
 
 function escapeLikePattern(value) {
   return String(value || "").replace(/[\\%_]/g, "\\$&");
