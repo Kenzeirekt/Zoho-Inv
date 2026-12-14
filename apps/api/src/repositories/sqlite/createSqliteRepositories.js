@@ -1249,7 +1249,7 @@ export function createSqliteRepositories(db) {
           WHERE id=@id AND status='pending'`).run({
           id,invoiceNumber:data.invoiceNumber,invoiceDate:data.invoiceDate,purchaseMethod:data.purchaseMethod,
           subtotal:data.subtotal,discount:data.discount,taxAmount:data.taxAmount,otherCharges:data.otherCharges,
-          totalAmount:data.totalAmount,paymentsJson:JSON.stringify(data.payments || []),notes:data.notes || null,userId
+          totalAmount:data.totalAmount,supplierName:data.supplierName || null,paymentsJson:JSON.stringify(data.payments || []),notes:data.notes || null,userId
         });
         if(!result.changes){
           const existing=this.findInvoiceIntakeById(id);
