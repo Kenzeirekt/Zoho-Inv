@@ -810,11 +810,11 @@ export function createPostgresRepositories(pool) {
         UPDATE invoice_intakes SET status='reconciled', reconciliation_date=now(),
           invoice_number=$1, invoice_date=$2, purchase_method=$3, subtotal=$4,
           discount=$5, tax_amount=$6, other_charges=$7, total_amount=$8,
-          payments=$9::jsonb, notes=$10, reconciled_by=$11, updated_at=now()
+          payments=$9::jsonb, notes=$10, supplier_name=COALESCE($11,supplier_name), reconciled_by=$12, updated_at=now()
         WHERE id=$12 AND status='pending' RETURNING *
       `, [data.invoiceNumber,data.invoiceDate,data.purchaseMethod,data.subtotal,data.discount,
         data.taxAmount,data.otherCharges,data.totalAmount,JSON.stringify(data.payments || []),
-        data.notes || null,userId,id]);
+        data.notes || null,data.supplierName || null,userId,id]);
       if (!r.rowCount) {
         const existing=await this.findInvoiceIntakeById(id);
         if (!existing) return null;
