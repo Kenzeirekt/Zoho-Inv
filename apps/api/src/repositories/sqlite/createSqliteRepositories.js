@@ -39,6 +39,8 @@ function mapInventoryRow(row) {
     packageTypeId: row.package_type_id ?? null,
     packageTypeName: row.package_type_name_snapshot ?? null,
     status: row.status,
+    reconciledAt: row.reconciled_at ?? null,
+    reconciled_at: row.reconciled_at ?? null,
     version: Number(row.version ?? 1),
     image: row.image ?? null,
     notes: row.notes ?? null,
@@ -763,6 +765,7 @@ export function createSqliteRepositories(db) {
           UPDATE inventory_items
           SET quantity = @quantity,
               status = COALESCE(@status, status),
+              reconciled_at = CASE WHEN @status = 'reconciled' THEN COALESCE(reconciled_at, datetime('now')) ELSE reconciled_at END,
               version = version + 1,
               updated_at = datetime('now')
           WHERE id = @id
