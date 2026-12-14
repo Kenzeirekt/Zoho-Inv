@@ -1031,7 +1031,7 @@ function invoiceIntakePage() {
 
 function getInvoiceIntakeDraft(row) {
   if(!state.invoiceIntakeDraft || state.invoiceIntakeDraft.id!==row.id) {
-    state.invoiceIntakeDraft={id:row.id,invoiceNumber:"",invoiceDate:row.intakeDate||todayDate(),purchaseMethod:"Direct Supplier",subtotal:0,discount:0,taxAmount:0,otherCharges:0,notes:""};
+    state.invoiceIntakeDraft={id:row.id,supplierName:row.supplierName||"",invoiceNumber:"",invoiceDate:row.intakeDate||todayDate(),purchaseMethod:"Direct Supplier",subtotal:0,discount:0,taxAmount:0,otherCharges:0,notes:""};
     state.invoiceIntakePayments=[];
   }
   return state.invoiceIntakeDraft;
@@ -2166,7 +2166,7 @@ function bindEvents() {
     const sync=()=>{
       const d=state.invoiceIntakeDraft;if(!d)return;
       const fd=new FormData(invoiceRecForm);
-      for(const key of ["invoiceNumber","invoiceDate","purchaseMethod","notes"])if(fd.has(key))d[key]=fd.get(key);
+      for(const key of ["supplierName","invoiceNumber","invoiceDate","purchaseMethod","notes"])if(fd.has(key))d[key]=fd.get(key);
       for(const key of ["subtotal","discount","taxAmount","otherCharges"])if(fd.has(key))d[key]=Number(fd.get(key)||0);
       document.querySelectorAll("[data-invoice-pay-field]").forEach(el=>{
         const i=Number(el.dataset.idx),key=el.dataset.invoicePayField;
@@ -2193,7 +2193,7 @@ function bindEvents() {
       e.target.dataset.submitting="true";const submit=e.target.querySelector('button[type="submit"]');if(submit)submit.disabled=true;
       try{
         await api("/invoice-intakes/"+encodeURIComponent(d.id)+"/reconcile",{method:"PUT",idempotencyKey:createIdempotencyKey(),body:JSON.stringify({
-          supplierName:String(state.selectedInvoiceIntake.supplierName||"").trim()||null,
+          supplierName:String(d.supplierName||"").trim()||null,
           invoiceNumber:d.invoiceNumber,invoiceDate:d.invoiceDate,purchaseMethod:d.purchaseMethod,
           subtotal:totals.subtotal,discount:Number(d.discount||0),taxAmount:Number(d.taxAmount||0),
           otherCharges:Number(d.otherCharges||0),totalAmount:totals.total,
