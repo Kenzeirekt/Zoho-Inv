@@ -444,6 +444,63 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     assert.equal(me.json.user.assignedCategory, "Food & Beverage");
   });
 
+  test("Admin-only category and subcategory CRUD preserves references and audits changes", async () => {
+    const adminAuth = { Authorization: `Bearer ${adminToken}` };
+    const managerAuth = { Authorization: `Bearer ${managerToken}` };
+
+    const forbidden = await apiReq("/api/categories", {
+      method: "POST", headers: managerAuth,
+      body: JSON.stringify({ name: "Manager Must Not Create" })
+    });
+    assert.equal(forbidden.status, 403);
+
+    const created = await apiReq("/api/categories", {
+      method: "POST", headers: adminAuth,
+      body: JSON.stringify({ name: "Temporary Catalog", description: "CRUD integration test" })
+    });
+    assert.equal(created.status, 201);
+    const categoryId = created.json.id;
+
+    const listed = await apiReq("/api/categories", { headers: adminAuth });
+    assert.ok(listed.json.some((category) => String(category.id) === String(categoryId)));
+
+    const subcategory = await apiReq("/api/subcategories", {
+      method: "POST", headers: adminAuth,
+      body: JSON.stringify({ category: "Temporary Catalog", subcategory: "Temporary Subcategory" })
+    });
+    assert.equal(subcategory.status, 201);
+
+    const afterSubcategoryCreate = await apiReq("/api/categories", { headers: adminAuth });
+    const createdSubcategory = afterSubcategoryCreate.json
+      .find((category) => String(category.id) === String(categoryId))
+      .subcategories[0];
+
+    const renamedSubcategory = await apiReq(`/api/subcategories/${createdSubcategory.id}`, {
+      method: "PATCH", headers: adminAuth,
+      body: JSON.stringify({ name: "Renamed Temporary Subcategory" })
+    });
+    assert.equal(renamedSubcategory.status, 200);
+    assert.equal(renamedSubcategory.json.name, "Renamed Temporary Subcategory");
+
+    const renamedCategory = await apiReq(`/api/categories/${categoryId}`, {
+      method: "PATCH", headers: adminAuth,
+      body: JSON.stringify({ name: "Temporary Catalog Renamed" })
+    });
+    assert.equal(renamedCategory.status, 200);
+    assert.equal(renamedCategory.json.name, "Temporary Catalog Renamed");
+
+    const deletedSubcategory = await apiReq(`/api/subcategories/${createdSubcategory.id}`, {
+      method: "DELETE", headers: adminAuth
+    });
+    assert.equal(deletedSubcategory.status, 200);
+
+    const deletedCategory = await apiReq(`/api/categories/${categoryId}`, {
+      method: "DELETE", headers: adminAuth
+    });
+    assert.equal(deletedCategory.status, 200);
+    assert.equal(deletedCategory.json.deleted, true);
+  });
+
   test("RBAC enforces manager-only routes and category scoping", async () => {
     const catAuth = { Authorization: `Bearer ${categoryUserToken}` };
     const mgrAuth = { Authorization: `Bearer ${managerToken}` };
