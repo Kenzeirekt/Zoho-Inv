@@ -771,6 +771,7 @@ function mobileItemRow(item) {
         <div>
           <span style="font-size:11px;color:var(--muted);font-weight:600">Stock:</span>
           <strong style="font-size:14px;color:var(--ink);font-variant-numeric:tabular-nums">${item.quantity} ${esc(item.unit)}</strong>
+          <div style="font-size:10px;color:var(--muted);margin-top:4px">Intake date: ${esc((item.enteredAt || item.entered_at || "").slice(0,10) || "—")}${item.status !== "pending" ? ` · Reconciliation date: ${esc((item.reconciledAt || item.reconciled_at || "").slice(0,10) || "—")}` : ""}</div>
         </div>
         <button type="button" class="button ${item.status === "pending" ? "primary" : "secondary"}" style="min-height:36px;padding:5px 12px;font-size:12px" data-reconcile="${esc(item.id)}" ${item.status !== "pending" ? "disabled" : ""}>
           ${item.status === "pending" ? "Reconcile →" : "Finalized"}
@@ -995,22 +996,21 @@ function intakePage() {
 }
 
 function selectionPage() {
-  const items = visibleItems();
-  const filtered = items.filter((item) => {
-    const q = (state.searchQuery || "").toLowerCase();
-    const matchesQuery = !q || [item.description,item.category,item.subcategory,item.location,item.notes].some(v => String(v || "").toLowerCase().includes(q));
-    return matchesQuery && (state.statusFilter === "all" || item.status === state.statusFilter);
-  });
-  const eligible = filtered.filter(item => item.status === "pending");
+  if (state.queueTab === "invoices") return invoiceQueuePage();
+  const items = visibleItems().filter(item => item.status === "pending");
+  const q = (state.searchQuery || "").toLowerCase();
+  const filtered = items.filter(item => !q || [item.description,item.category,item.subcategory,item.location,item.notes].some(v=>String(v||"").toLowerCase().includes(q)));
+  const eligible = filtered;
   const selectedCount = state.selectedItemIds.length;
   const allSelected = eligible.length > 0 && eligible.every(item => state.selectedItemIds.includes(item.id));
   return `
-    <div class="toolbar"><div><div class="eyebrow">Inventory Queue</div><h2>Select Item to Reconcile</h2></div><button type="button" class="button primary" data-page="intake">＋ Add Item</button></div>
+    <div class="toolbar"><div><div class="eyebrow">Inventory Queue</div><h2>Items Awaiting Reconciliation</h2></div><button type="button" class="button primary" data-page="intake">＋ Add Item</button></div>
     <div class="panel" style="padding:15px">
-      <div class="filters" style="margin-bottom:14px">
-        <input class="search" id="item-search" placeholder="Search items, subcategory, location, notes..." value="${esc(state.searchQuery)}">
-        <select id="status-filter" style="width:auto;min-width:140px"><option value="all" ${state.statusFilter==="all"?"selected":""}>All Statuses</option><option value="pending" ${state.statusFilter==="pending"?"selected":""}>Pending Only</option><option value="reconciled" ${state.statusFilter==="reconciled"?"selected":""}>Reconciled Only</option></select>
+      <div style="display:flex;gap:8px;margin-bottom:14px">
+        <button class="button ${state.queueTab==="items"?"primary":"secondary"}" data-queue-tab="items">Items</button>
+        <button class="button ${state.queueTab==="invoices"?"primary":"secondary"}" data-queue-tab="invoices">Invoices (${state.invoiceIntakes.filter(x=>x.status==="pending").length})</button>
       </div>
+      <div class="filters" style="margin-bottom:14px"><input class="search" id="item-search" placeholder="Search pending items..." value="${esc(state.searchQuery)}"></div>
       ${hasBusinessWideAccess() ? `
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
           <label style="display:flex;align-items:center;gap:7px;font-size:12px;font-weight:600"><input type="checkbox" data-select-all ${allSelected?"checked":""} ${eligible.length?"":"disabled"}> Select all eligible</label>
@@ -1024,8 +1024,36 @@ function selectionPage() {
           </div>` : ""}
       ` : ""}
       <div id="item-list-container">
-        ${filtered.length ? filtered.map(item => `<div style="display:flex;align-items:stretch;gap:8px">${hasBusinessWideAccess() && item.status==="pending" ? `<label style="display:flex;align-items:center;padding:0 4px"><input type="checkbox" data-select-item="${esc(item.id)}" ${state.selectedItemIds.includes(item.id)?"checked":""} aria-label="Select ${esc(item.description)}"></label>` : ""}<div style="flex:1;min-width:0">${mobileItemRow(item)}</div></div>`).join("") : '<div class="empty">No inventory items match your search.</div>'}
+        ${filtered.length ? filtered.map(item=>`<div style="display:flex;align-items:stretch;gap:8px">${hasBusinessWideAccess()? `<label style="display:flex;align-items:center;padding:0 4px"><input type="checkbox" data-select-item="${esc(item.id)}" ${state.selectedItemIds.includes(item.id)?"checked":""} aria-label="Select ${esc(item.description)}"></label>`:""}<div style="flex:1;min-width:0">${mobileItemRow(item)}</div></div>`).join("") : '<div class="empty">No items are awaiting reconciliation.</div>'}
       </div>
+    </div>`;
+}
+
+function invoiceQueuePage() {
+  const rows=state.invoiceIntakes.filter(x=>x.status==="pending");
+  return `
+    <div class="toolbar"><div><div class="eyebrow">Inventory Queue</div><h2>Invoices Awaiting Reconciliation</h2></div></div>
+    <div class="panel" style="padding:15px">
+      <div style="display:flex;gap:8px;margin-bottom:14px">
+        <button class="button secondary" data-queue-tab="items">Items</button>
+        <button class="button primary" data-queue-tab="invoices">Invoices (${rows.length})</button>
+      </div>
+      ${rows.length?rows.map(row=>`
+        <div class="mobile-item-card" style="margin-bottom:10px">
+          <div class="mobile-card-top"><div><div class="item-name">Invoice intake · ${esc(row.id)}</div><div class="item-meta">${esc(row.supplierName || "Supplier not specified")}</div></div><span class="badge pending">Pending</span></div>
+          <div class="mobile-card-body"><div><div style="font-size:11px;color:var(--muted)">Intake date</div><strong>${esc(row.intakeDate)}</strong></div><button class="button primary" data-reconcile-invoice-intake="${esc(row.id)}">Reconcile Invoice →</button></div>
+        </div>`).join(""):'<div class="empty">No invoices are awaiting reconciliation.</div>'}
+    </div>`;
+}
+
+function inventoryPage() {
+  const items=visibleItems().filter(item=>item.status==="reconciled"||item.status==="finalized");
+  const q=(state.searchQuery||"").toLowerCase();
+  const filtered=items.filter(item=>!q||[item.description,item.category,item.subcategory,item.location].some(v=>String(v||"").toLowerCase().includes(q)));
+  return `
+    <div class="toolbar"><div><div class="eyebrow">Finalized Stock</div><h2>Inventory</h2><p>Reconciled items available in stock.</p></div></div>
+    <div class="panel" style="padding:15px"><div class="filters" style="margin-bottom:14px"><input class="search" id="item-search" placeholder="Search inventory..." value="${esc(state.searchQuery)}"></div>
+      ${filtered.length?filtered.map(mobileItemRow).join(""):'<div class="empty">No finalized inventory items yet. Reconciled queue items will appear here.</div>'}
     </div>`;
 }
 
