@@ -444,6 +444,25 @@ describe("Stockwise Data Model, Migration & API Integration Suite", () => {
     assert.equal(me.json.user.assignedCategory, "Food & Beverage");
   });
 
+  test("CORS accepts the Stockwise branch alias and unique Vercel deployment URLs", async () => {
+    const origins = [
+      "https://stockwise-j8bkvs70y-eemon-mukherjees-projects.vercel.app",
+      "https://stockwise-git-deploy-readiness-eemon-mukherjees-projects.vercel.app"
+    ];
+    for (const origin of origins) {
+      const preflight = await apiReq("/health", {
+        method: "OPTIONS",
+        headers: {
+          Origin: origin,
+          "Access-Control-Request-Method": "GET",
+          "Access-Control-Request-Headers": "authorization"
+        }
+      });
+      assert.equal(preflight.status, 204);
+      assert.equal(preflight.headers.get("access-control-allow-origin"), origin);
+    }
+  });
+
   test("Admin-only category and subcategory CRUD preserves references and audits changes", async () => {
     const adminAuth = { Authorization: `Bearer ${adminToken}` };
     const managerAuth = { Authorization: `Bearer ${managerToken}` };
