@@ -276,7 +276,7 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
             });
           }
           const current = await repos.inventory.findById(line.item.id);
-          await repos.inventory.setQuantityAndStatus(line.item.id, { quantity: Number(current.quantity), status: "reconciled", expectedVersion: current.version });
+          await repos.inventory.setQuantityAndStatus(line.item.id, { quantity: Number(current.quantity), status: "reconciled", reconciledAt: payload.reconciliationDate || null, expectedVersion: current.version });
         }
       }
 
@@ -666,12 +666,14 @@ export function createPurchasingService(repos, supplierService, stockMovementSer
           referenceType: "PURCHASE_INVOICE",
           referenceId: invoiceId,
           createdBy: user.id,
-          nextStatus: finalItemStatus
+          nextStatus: finalItemStatus,
+          reconciledAt: payload.reconciliationDate || null
         });
       } else {
         await repos.inventory.setQuantityAndStatus(item.id, {
           quantity: verifiedQty,
           status: finalItemStatus,
+          reconciledAt: payload.reconciliationDate || null,
           expectedQuantity: round2(item.quantity),
           expectedVersion: item.version
         });
