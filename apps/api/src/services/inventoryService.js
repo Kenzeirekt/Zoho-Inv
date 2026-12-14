@@ -136,7 +136,7 @@ export function createInventoryService(repos, stockMovementService, mediaStorage
     const packageType = data.packageTypeId ? await repos.packageTypes.findActiveById(data.packageTypeId) : availablePackageTypes.find((entry) => entry.name.toLowerCase() === "loose") || availablePackageTypes[0];
     if (!packageType) throw new ValidationError("No active package type is configured");
     const numberOfUnits = Number(data.numberOfUnits ?? 1);
-    if (!Number.isFinite(numberOfUnits) || numberOfUnits <= 0) throw new ValidationError("Number of Units must be greater than zero");
+    if (!Number.isInteger(numberOfUnits) || numberOfUnits <= 0) throw new ValidationError("Number of Units must be a positive whole number");
     const storedImage = mediaStorage
       ? await mediaStorage.persistItemImage(data.image || null, id)
       : (data.image || null);
