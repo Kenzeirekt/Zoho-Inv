@@ -32,6 +32,10 @@ END $$;
 ALTER TABLE public.subcategories
   ALTER COLUMN catagoryid SET NOT NULL;
 
+-- Category master names are unique, ignoring case and surrounding whitespace.
+CREATE UNIQUE INDEX IF NOT EXISTS categories_lower_name_uidx
+  ON public.categories (lower(trim(name)));
+
 -- Required as the referenced key for the composite inventory FK.
 CREATE UNIQUE INDEX IF NOT EXISTS subcategories_category_subcategory_uidx
   ON public.subcategories (catagoryid, subcategoryid);
