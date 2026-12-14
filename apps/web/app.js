@@ -1774,6 +1774,93 @@ function bindEvents() {
     }
   });
 
+  // Admin category and subcategory master-data actions
+  document.querySelector("#create-category-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const name = form.querySelector('[name="categoryName"]').value.trim();
+    const description = form.querySelector('[name="categoryDescription"]').value.trim();
+    try {
+      await api("/categories", { method: "POST", body: JSON.stringify({ name, description: description || null }) });
+      await refreshAppData();
+      render();
+      showToast(`Created category "${name}"`);
+    } catch (err) { showError(err); }
+  });
+
+  document.querySelectorAll("[data-category-update-form]").forEach((form) => {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const id = form.dataset.categoryUpdateForm;
+      const name = form.querySelector('[name="categoryName"]').value.trim();
+      const description = form.querySelector('[name="categoryDescription"]').value.trim();
+      try {
+        await api(`/categories/${encodeURIComponent(id)}`, {
+          method: "PATCH", body: JSON.stringify({ name, description: description || null })
+        });
+        await refreshAppData();
+        render();
+        showToast(`Updated category "${name}"`);
+      } catch (err) { showError(err); }
+    });
+  });
+
+  document.querySelectorAll("[data-delete-category]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const id = button.dataset.deleteCategory;
+      const label = button.dataset.categoryLabel || "this category";
+      if (!window.confirm(`Delete "${label}"? This is allowed only when no inventory items or team assignments use it.`)) return;
+      try {
+        await api(`/categories/${encodeURIComponent(id)}`, { method: "DELETE" });
+        await refreshAppData();
+        render();
+        showToast(`Deleted category "${label}"`);
+      } catch (err) { showError(err); }
+    });
+  });
+
+  document.querySelectorAll("[data-subcategory-create-form]").forEach((form) => {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const category = form.dataset.subcategoryCreateForm;
+      const subcategory = form.querySelector('[name="subcategoryName"]').value.trim();
+      try {
+        await api("/subcategories", { method: "POST", body: JSON.stringify({ category, subcategory }) });
+        await refreshAppData();
+        render();
+        showToast(`Added "${subcategory}" to ${category}`);
+      } catch (err) { showError(err); }
+    });
+  });
+
+  document.querySelectorAll("[data-subcategory-update-form]").forEach((form) => {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const id = form.dataset.subcategoryUpdateForm;
+      const name = form.querySelector('[name="subcategoryName"]').value.trim();
+      try {
+        await api(`/subcategories/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ name }) });
+        await refreshAppData();
+        render();
+        showToast(`Updated subcategory "${name}"`);
+      } catch (err) { showError(err); }
+    });
+  });
+
+  document.querySelectorAll("[data-delete-subcategory]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const id = button.dataset.deleteSubcategory;
+      const label = button.dataset.subcategoryLabel || "this subcategory";
+      if (!window.confirm(`Delete subcategory "${label}"? This is allowed only when no inventory items use it.`)) return;
+      try {
+        await api(`/subcategories/${encodeURIComponent(id)}`, { method: "DELETE" });
+        await refreshAppData();
+        render();
+        showToast(`Deleted subcategory "${label}"`);
+      } catch (err) { showError(err); }
+    });
+  });
+
   // Navigation
   document.querySelectorAll("[data-page]").forEach((btn) => {
     btn.addEventListener("click", () => {
