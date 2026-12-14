@@ -587,16 +587,16 @@ export function createPostgresRepositories(pool) {
       }
       return this.findById(id);
     },
-    async setQuantityAndStatus(id, { quantity, status, expectedQuantity = undefined, expectedVersion = undefined }) {
+    async setQuantityAndStatus(id, { quantity, status, reconciledAt = null, expectedQuantity = undefined, expectedVersion = undefined }) {
       const r = await query(`
         UPDATE inventory_items SET quantity=$1, status=COALESCE($2,status),
-          reconciled_at=CASE WHEN $2='reconciled' THEN COALESCE(reconciled_at,now()) ELSE reconciled_at END,
+          reconciled_at=CASE WHEN $2='reconciled' THEN COALESCE($3::timestamptz,reconciled_at,now()) ELSE reconciled_at END,
           version=version+1, updated_at=now()
-        WHERE id=$3
-          AND ($4::double precision IS NULL OR abs(quantity-$4) < 0.0001)
-          AND ($5::integer IS NULL OR version=$5)
+        WHERE id=$4
+          AND ($5::double precision IS NULL OR abs(quantity-$5) < 0.0001)
+          AND ($6::integer IS NULL OR version=$6)
         RETURNING id`,
-      [quantity, status ?? null, id,
+      [quantity, status ?? null, reconciledAt || null, id,
         expectedQuantity !== undefined ? Number(expectedQuantity) : null,
         expectedVersion !== undefined ? Number(expectedVersion) : null]);
       if (!r.rowCount) {
